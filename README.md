@@ -12,6 +12,8 @@ Zero npm dependencies. Plain JavaScript and Python. The game itself is **not** i
 4. **Capture** (`tools/run.mjs`, `tools/cdp.mjs`). Chrome DevTools Protocol `Page.captureScreenshot` (JPEG q100) for every captured frame at 1.4x device scale, piped to ffmpeg, lanczos-scaled to 1920x1080, x264. Screenshots are used because the HUD is DOM, which an in-page `VideoEncoder` on the canvas would miss.
 5. **Assemble** (`tools/assemble.py`). Cuts the offline audio to the captured spans on exact frame boundaries (800 samples per frame at 48 kHz), 6 ms fades at seams, plain gain to -16 LUFS plus a limiter, then muxes AAC with the video.
 
+   `run.mjs` records, per span, its first frame on the 60 fps grid (`frame0`), that frame's exact virtual time (`v0f`) and the offset between the raw `v0` and `v0f` (`v0_off`). `assemble.py` cuts each span at its frame start and takes exactly `frames * 800` samples; a `v0` that falls mid-frame is floored to the frame start with the offset logged. Spans that start before `t0` or run past the end of `audio.wav` are silence-padded, never truncated, and the 6 ms fades act inside that padded span. An EDL without alignment fields still works: `v0` is floored onto the frame grid and a warning is printed. `tools/test_assemble_align.py` builds a mid-frame EDL plus synthetic audio and checks all of this.
+
 ## Requirements
 
 - Node.js 22 or newer (uses the built-in `WebSocket`)
@@ -52,6 +54,7 @@ Write your own `scenario.js` that defines `window.__film(from, to)` as a generat
 | `tools/run.mjs` | try and rec modes, ffmpeg pipe, edit list |
 | `tools/cdp.mjs` | headless Chrome launcher, static server, CDP client |
 | `tools/assemble.py` | audio cut, level, mux |
+| `tools/test_assemble_align.py` | acceptance test: mid-frame EDL, exact span lengths, silent pads, clean seams |
 | `tools/contact_sheet.py` | contact sheets from try-mode stills |
 | `tools/ev.mjs`, `probe.mjs`, `q*.js`, `realtime.mjs`, `shiptest.mjs` | diagnostics used while building (introspection, real-time comparison, lighting tests) |
 

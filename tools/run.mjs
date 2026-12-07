@@ -61,7 +61,13 @@ try {
     if (now0 === null) now0 = r.now;
     const vt = r.now;
     if (r.cap) {
-      if (!seg) { seg = { v0: vt, frames: 0, ch: r.ch }; }
+      if (!seg) {
+        // vt is the post-step clock; the virtual clock only moves in DT steps, so its 60 fps grid is n * DT.
+        // Snap vt onto that grid (tracking the settle steps too, not just the capture loop) and record both
+        // the aligned virtual time and how far the raw v0 sat from it; assemble.py cuts on the grid.
+        const g = vt / DT, n = Math.floor(g + 1e-3), v0f = n * DT;
+        seg = { v0: vt, frame0: n, v0f: v0f, v0_off: +(vt - v0f).toFixed(6), frames: 0, ch: r.ch };
+      }
       seg.frames++;
       if (MODE === 'rec') {
         const buf = await b.grab({ format: 'jpeg', quality: 100, fast: true });

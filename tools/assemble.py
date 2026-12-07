@@ -4,9 +4,14 @@ Cuts the page's own audio (audio.wav, one continuous render of the whole playthr
 captured (edl.json), joins them with short fades, levels the result and muxes it with video.mkv.
 
 Frame k of a span shows the world at virtual time v0 + k/60; the sound that starts at that moment is in [v0 + k/60, v0 + (k+1)/60),
-and 1/60 s = 800 samples at 48 kHz, so the audio is cut on exact frame boundaries.
+and 1/60 s = 800 samples at 48 kHz, so every span is cut to start on a frame boundary and is exactly frames * 800 samples long.
+
+The frame grid is n * 1/60 s on the page's virtual clock. run.mjs records the first frame of every span (frame0, the grid index)
+and its exact virtual time (v0f) plus v0_off (how far the raw post-step v0 sat from that grid line). If a span has no such
+alignment info (older or hand-made edls), v0 is floored onto the frame grid instead and a warning is printed. Audio outside
+audio.wav (before t0 or past its end) is replaced with silence and the span keeps its full length.
 """
-import json, os, re, subprocess, sys, wave
+import json, math, os, re, subprocess, sys, wave
 import numpy as np
 
 FF = os.environ.get('FFMPEG', 'ffmpeg')
@@ -17,6 +22,31 @@ t0 = json.load(open(os.path.join(rec, 'audio.json')))['t0']
 SR, FPS = 48000, edl['fps']
 SPF = SR // FPS
 assert SR % FPS == 0
+FRAME_MS = 1000.0 / FPS
+GRID_EPS = 1e-4              # in frames (1.7 us); absorbs float drift when flooring onto the grid
+OFF_EPS_MS = 0.005           # offsets below this are float noise, not worth reporting
+# accepted spellings of the frame-alignment info run.mjs writes (v0f/frame0/v0_off) and plausible cousins,
+# so hand-made edls do not silently fall into the legacy path
+START_KEYS = ('v0f', 'v0_aligned', 'aligned_v0', 'fv0')
+OFFSET_KEYS = ('v0_off', 'v0_offset', 'align_off')
+FRAME_KEYS = ('frame0', 'firstFrame', 'f0')
+
+def span_start_ms(s):
+    """Unsnapped virtual time (ms) for a span's first frame and the field it came from (None if the edl has no info)."""
+    for k in START_KEYS:
+        if k in s:
+            return float(s[k]), k
+    for k in OFFSET_KEYS:
+        if k in s:
+            return float(s['v0']) - float(s[k]), k
+    for k in FRAME_KEYS:
+        if k in s:
+            return float(s[k]) * FRAME_MS, k
+    return float(s['v0']), None
+
+def frame_floor_ms(ms):
+    """Floor a virtual time onto the frame grid (n * 1/60 s); the small tolerance keeps float drift from landing one frame low."""
+    return math.floor(ms / FRAME_MS + GRID_EPS) * FRAME_MS
 
 with wave.open(os.path.join(rec, 'audio.wav')) as w:
     assert w.getframerate() == SR and w.getnchannels() == 2 and w.getsampwidth() == 2
@@ -41,21 +71,39 @@ if n_mkv != total:
 FADE = int(0.006 * SR)
 parts = []
 for i, s in enumerate(segs):
-    a = int(round((s['v0'] / 1000.0 - t0) * SR))
+    raw_ms, src = span_start_ms(s)
+    start_ms = frame_floor_ms(raw_ms)
+    v0 = float(s['v0']) if 'v0' in s else raw_ms
+    off = v0 - start_ms                # report the offset from the original v0, as that is what the user sees
+    if src is None:
+        # legacy edl: no alignment info at all; floor the raw v0 onto the frame grid and say so
+        print('WARNING: seg %d has no frame alignment info (no v0f/frame0/v0_off in edl); flooring v0 %.3f ms to %.3f ms%s'
+              % (i, v0, start_ms, (' (%.2f ms offset dropped)' % off) if abs(off) >= OFF_EPS_MS else ''))
+    elif abs(off) >= OFF_EPS_MS:
+        print('        seg %d frame start %.3f ms via %s; v0 was %.3f ms, offset %+.2f ms' % (i, start_ms, src, v0, off))
+    a = int(round((start_ms / 1000.0 - t0) * SR))
     n = s['frames'] * SPF
+    # copy only the part of the span that really exists in audio.wav; everything else stays the zeros below
     chunk = np.zeros((n, 2), np.float32)
     lo, hi = max(a, 0), min(a + n, len(pcm))
     if hi > lo:
         chunk[lo - a:hi - a] = pcm[lo:hi]
-    if i > 0:  # seam from a cut
+    if i > 0:  # seam from a cut; the fade lives inside the (possibly silence-padded) span, never over the neighbours
         chunk[:FADE] *= np.linspace(0, 1, FADE, dtype=np.float32)[:, None]
     if i < len(segs) - 1:
         chunk[-FADE:] *= np.linspace(1, 0, FADE, dtype=np.float32)[:, None]
     parts.append(chunk)
-    print('  seg %2d  %-9s v0 %.3f s  %5d frames  %.2f s  audio from sample %d%s' % (i, s.get('ch', ''), s['v0'] / 1000, s['frames'], s['frames'] / FPS, a, '  (before audio start)' if a < 0 else ''))
+    note = ''
+    if a < 0:
+        note = '  (+%.1f ms silent before audio start)' % (-a / SR * 1000)
+    if a + n > len(pcm):
+        note += '  (+%.1f ms silent past audio end)' % ((a + n - len(pcm)) / SR * 1000)
+    print('  seg %2d  %-9s v0 %.3f s  %5d frames  %.2f s  audio from sample %d%s' % (i, s.get('ch', ''), (float(s['v0']) if 'v0' in s else start_ms) / 1000, s['frames'], s['frames'] / FPS, a, note))
 audio = np.concatenate(parts)
 dur = len(audio) / SR
-print('assembled audio %.3f s | video %.3f s' % (dur, total / FPS))
+if len(audio) != total * SPF:
+    sys.exit('span length mismatch: %d samples vs %d expected (%d frames x %d)' % (len(audio), total * SPF, total, SPF))
+print('assembled audio %.3f s | video %.3f s | %d samples = %d frames x %d' % (dur, total / FPS, len(audio), total, SPF))
 raw = os.path.join(rec, 'audio.cut.wav')
 with wave.open(raw, 'wb') as w:
     w.setnchannels(2); w.setsampwidth(2); w.setframerate(SR)
