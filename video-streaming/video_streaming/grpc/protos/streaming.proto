@@ -1,0 +1,910 @@
+syntax = "proto3";
+
+service Streaming{
+  rpc create_job(JobRequest) returns (JobResponse) {}
+  rpc get_results(JobsResultsRequest) returns (JobsResultsResponse) {}
+  rpc revoke_jobs(RevokeJobsRequest) returns (RevokeJobsResponse) {}
+  rpc revoke_job_outputs(RevokeOutputsRequest) returns (RevokeOutputsResponse) {}
+  rpc start_playback_session(StartPlaybackSessionRequest) returns (StartPlaybackSessionResponse) {}
+  rpc record_playback_event(RecordPlaybackEventRequest) returns (RecordPlaybackEventResponse) {}
+  rpc get_playback_qoe_report(GetPlaybackQoEReportRequest) returns (PlaybackQoEReportResponse) {}
+  rpc get_delivery_telemetry_report(DeliveryTelemetryQueryRequest) returns (DeliveryTelemetryReportResponse) {}
+  rpc provision_tenant_job_quota_policy(ProvisionTenantJobQuotaPolicyRequest) returns (TenantJobQuotaPolicyResponse) {}
+  rpc list_tenant_job_quota_policies(ListTenantJobQuotaPoliciesRequest) returns (ListTenantJobQuotaPoliciesResponse) {}
+  rpc list_tenant_job_quota_audit_events(ListTenantJobQuotaAuditEventsRequest) returns (ListTenantJobQuotaAuditEventsResponse) {}
+  rpc get_webhook_delivery_history(GetWebhookDeliveryHistoryRequest) returns (WebhookDeliveryHistoryResponse) {}
+  rpc provision_capacity_pool(ProvisionCapacityPoolRequest) returns (CapacityPoolResponse) {}
+  rpc list_capacity_pools(ListCapacityPoolsRequest) returns (ListCapacityPoolsResponse) {}
+  rpc list_capacity_pool_audit_events(ListCapacityPoolAuditEventsRequest) returns (ListCapacityPoolAuditEventsResponse) {}
+  rpc provision_tenant_capacity_policy(ProvisionTenantCapacityPolicyRequest) returns (TenantCapacityPolicyResponse) {}
+  rpc list_tenant_capacity_policies(ListTenantCapacityPoliciesRequest) returns (ListTenantCapacityPoliciesResponse) {}
+  rpc list_tenant_capacity_policy_audit_events(ListTenantCapacityPolicyAuditEventsRequest) returns (ListTenantCapacityPolicyAuditEventsResponse) {}
+  rpc list_capacity_reservations_requiring_reconciliation(ListCapacityReservationsRequest) returns (ListCapacityReservationsResponse) {}
+  rpc reconcile_capacity_reservation(ReconcileCapacityReservationRequest) returns (ReconcileCapacityReservationResponse) {}
+
+  rpc create_creative_project(CreateCreativeProjectRequest) returns (CreativeProjectResponse) {}
+  rpc get_creative_project(GetCreativeProjectRequest) returns (CreativeProjectResponse) {}
+  rpc list_creative_projects(ListCreativeProjectsRequest) returns (ListCreativeProjectsResponse) {}
+  rpc create_creative_project_revision(CreateCreativeProjectRevisionRequest) returns (CreativeProjectRevisionResponse) {}
+  rpc get_creative_project_revision(GetCreativeProjectRevisionRequest) returns (CreativeProjectRevisionResponse) {}
+  rpc list_creative_project_revisions(ListCreativeProjectRevisionsRequest) returns (ListCreativeProjectRevisionsResponse) {}
+  rpc create_creative_scene(CreateCreativeSceneRequest) returns (CreativeProjectEntityResponse) {}
+  rpc create_creative_shot(CreateCreativeShotRequest) returns (CreativeProjectEntityResponse) {}
+  rpc create_creative_character(CreateCreativeCharacterRequest) returns (CreativeProjectEntityResponse) {}
+  rpc create_creative_asset(CreateCreativeAssetRequest) returns (CreativeProjectEntityResponse) {}
+  rpc update_creative_project_entity(UpdateCreativeProjectEntityRequest) returns (CreativeProjectEntityResponse) {}
+  rpc list_creative_project_entities(ListCreativeProjectEntitiesRequest) returns (ListCreativeProjectEntitiesResponse) {}
+}
+
+message JobRequest {
+
+  // to call client when the task is finished
+  string webhook_url = 1;
+  string reference_id = 2;
+
+  // the target video on s3 to convert
+  Video video = 3;
+
+  // watermark image
+  Watermark watermark = 4;
+
+  // every output includes destination s3 key, and convert details
+  repeated PlaylistOutput playlists = 5;
+  repeated ThumbnailOutput thumbnails = 6;
+
+  // Client-supplied idempotency key. Empty preserves legacy create-new behavior.
+  string idempotency_key = 7;
+
+  // Optional independent HMAC-SHA256 signing key for outbound webhooks.
+  // Requires webhook_url; minimum 32 UTF-8 bytes. Never reuse the URL secret.
+  string webhook_signing_secret = 8;
+  // Optional immutable creative ProjectRevision pin. Supply both fields together.
+  string project_id = 9;
+  string project_revision_id = 10;
+}
+enum Protocol {
+  HLS = 0;
+  DASH = 1;
+}
+message InputFile{
+
+}
+message Video{
+  S3Input s3_input = 1;
+  //
+}
+message Watermark{
+  S3Input s3_input = 1;
+  // upload watermarked video to s3
+  S3Output upload_to = 2;
+  WatermarkPosition position = 3;
+}
+enum WatermarkPosition {
+    CENTER = 0;
+    FIX_TOP_LEFT = 1;
+//    FIX_TOP_RIGHT = 2;
+//    FIX_TOP_CENTER = 3;
+//    FIX_BOTTOM_LEFT = 4;
+//    FIX_BOTTOM_RIGHT = 5;
+//    FIX_BOTTOM_CENTER = 6;
+//    ANIMATE_LEFT_TO_RIGHT = 7;
+//    ANIMATE_TOP_TO_BOTTOM = 8;
+}
+message PlaylistOutput{
+  Protocol protocol = 1;
+  S3Output upload_to = 2;
+  ConvertOptions options = 3;
+  bool use_watermark = 4;
+}
+message ThumbnailOutput{
+  string thumbnail_time = 1;
+  S3Output upload_to = 2;
+  ThumbnailOptions options = 3;
+  bool use_watermark = 4;
+}
+message ThumbnailOptions{
+  int32 scale_width = 1;
+  int32 scale_height = 2;
+}
+message S3Input{
+  string key = 1;
+  string bucket = 2;
+}
+message S3Output{
+  string key = 1;
+  string bucket = 2;
+  bool create_bucket = 3;
+  bool dont_replace = 4;
+}
+message UploadedTo{
+  string key = 1;
+  string bucket = 2;
+}
+message H264{
+  enum VideoCodec {
+    LIBX264 = 0;
+    H264 = 1;
+    H264_AFM = 2;
+    H264_NVENC = 3;
+  }
+  enum AudioCodec {
+    AAC = 0;
+    COPY = 1;
+    LIBVO_AACENC = 2; // libfaac is not supported anymore. Instead use libvo_aacenc
+    LIBMP3LAME = 3;
+    LIBFDK_AAC = 4;
+  }
+  VideoCodec video_codec = 1;
+  AudioCodec audio_codec = 2;
+}
+message Hevc{
+  enum VideoCodec {
+    LIBX265 = 0;
+    H265 = 1;
+  }
+  enum AudioCodec {
+    AAC = 0;
+    COPY = 1;
+    LIBVO_AACENC = 2;
+    LIBMP3LAME = 3;
+    LIBFDK_AAC = 4;
+  }
+  VideoCodec video_codec = 3;
+  AudioCodec audio_codec = 4;
+}
+message Vp9{
+  enum VideoCodec {
+    LIBVPX_VP9 = 0;
+    H265 = 1;
+  }
+  enum AudioCodec {
+    AAC = 0;
+    COPY = 1;
+    LIBVO_AACENC = 2;
+    LIBMP3LAME = 3;
+    LIBFDK_AAC = 4;
+  }
+  VideoCodec video_codec = 3;
+  AudioCodec audio_codec = 4;
+}
+enum QualityName {
+  R_144P = 0;
+  R_240P = 1;
+  R_360P = 2;
+  R_480P = 3;
+  R_720P = 4;
+  R_1080P = 5;
+  R_2K = 6;
+  R_4K = 7;
+}
+message QualitySize{
+  int32 width = 1;  // 256
+  int32 height = 2;  // 144
+}
+message QualityBitrate{
+  int32 video = 1;  // 95 * 1024
+  int32 audio = 2;  // 64 * 1024
+  int32 overall = 3;
+}
+message CustomQuality{
+    QualitySize size = 1;
+    QualityBitrate bitrate = 2;
+}
+message ConvertOptions{
+  // HLS segments can be fmp4 or ts
+  bool fmp4 = 1;
+
+  oneof encode_format {
+     H264 h264 = 2;
+     Hevc hevc = 3;
+     Vp9 vp9 = 4;
+  }
+  repeated QualityName quality_names = 5;
+  repeated CustomQuality custom_qualities = 6;
+}
+message JobResponse {
+  string tracking_id = 1;
+}
+
+message JobsResultsRequest {
+  repeated string tracking_ids = 1;
+}
+message JobsResultsResponse {
+  repeated ResultDetails results = 1;
+}
+enum PrimaryStatus {
+
+  QUEUING_CHECKS = 0;
+  CHECKING = 1;
+  CHECKS_FINISHED = 2;
+
+  QUEUING_INPUTS_DOWNLOADING = 3;
+  INPUTS_DOWNLOADING = 4;
+  ALL_INPUTS_DOWNLOADED = 5;
+
+  QUEUING_OUTPUTS = 6;
+  OUTPUTS_PROGRESSING = 7;
+  FINISHED = 8;
+
+  REVOKED = 9;
+  FAILED = 10;
+
+}
+enum StopReason{
+  NO_REASON = 0;
+
+  FORCE_REVOKED = 1;
+  INTERNAL_ERROR = 2;
+
+  INPUT_VIDEO_ON_S3_IS_404_OR_403 = 3;
+
+  FAILED_INPUT_KEY_CHECKING = 4;
+
+  FAILED_OUTPUT_BUCKET_CHECKING = 5;
+  OUTPUT_BUCKET_ON_S3_IS_404_OR_403 = 6;
+
+  FAILED_OUTPUT_KEY_CHECKING = 7;
+  OUTPUT_KEY_IS_ALREADY_EXIST = 8;
+
+  DOWNLOADING_FAILED = 9;
+
+  FAILED_ANALYZE_INPUT = 10;
+  INPUT_VIDEO_CODEC_TYPE_IN_NOT_VIDEO = 11;
+  AGGREGATE_INPUTS_FAILED = 12;
+
+  FAILED_CREATE_PLAYLIST = 13;
+  INPUT_VIDEO_SIZE_CAN_NOT_BE_ZERO = 14;
+  REPRESENTATION_NEEDS_BOTH_SIZE_AND_BITRATE = 15;
+
+  FAILED_UPLOAD_DIRECTORY = 16;
+  FAILED_GENERATE_THUMBNAIL = 17;
+  FAILED_UPLOAD_FILE = 18;
+  FAILED_ADD_WATERMARK = 19;
+  JOB_TIMEOUT = 20;
+
+}
+message ResultDetails {
+  string tracking_id = 1;
+  string reference_id = 2;
+  PrimaryStatus status = 3;
+  StopReason reason = 4;
+  int32 total_outputs = 5;
+  int32 revoked_outputs = 6; // when job force stopped, is equal to total_outputs
+  int32 ready_outputs = 7; // number of outputs that successfully finished
+  int32 failed_outputs = 8; // number of outputs that failed
+  Checks checks = 9;
+  repeated InputDetails inputs = 10;
+  Playlists playlists = 11;
+  Thumbnails thumbnails = 12;
+  WatermarkedVideoDetails watermarked_video = 13;
+}
+message GeneralInfo{
+    float duration = 1; // 68.843000
+    int64 file_size = 2;
+    int64 bit_rate = 3;
+    // ffprobe gives a list of formats inside the format_name value
+    string file_formats = 4; // 'mov,mp4,m4a,3gp,3g2,mj2'
+}
+message VideoInfo{
+    string codec = 1;
+    int64 width = 2;
+    int64 height = 3;
+    string frame_rate = 4;  // '30/1'
+    int64 bit_rate = 5;
+}
+message AudioInfo{
+    string codec = 1;
+    int64 sample_rate = 2;
+    int64 bit_rate = 3;
+    string channel_layout = 4;  // 'stereo'
+}
+message OriginalFileInfo{
+    GeneralInfo general = 1;
+    VideoInfo video = 2;
+    AudioInfo audio = 3;
+}
+message Checks {
+    int64 total = 3;
+    int64 passed = 4;
+}
+enum OutputStatus {
+  PREPARATION_PROCESSING = 0;
+  PROCESSING = 1;
+  PROCESSING_FINISHED = 2;
+
+  QUEUING_UPLOADING = 3;
+  UPLOADING = 4;
+  UPLOADING_FINISHED = 5;
+
+  OUTPUT_REVOKED = 6;
+  OUTPUT_FAILED = 7;
+}
+message Playlists{
+  repeated PlaylistDetails outputs = 1;
+}
+message Thumbnails{
+  repeated ThumbnailDetails outputs = 1;
+}
+message WatermarkedVideoDetails{
+    string id = 1;
+    OutputStatus status = 2;
+    Progress output_progress = 3;
+//    bool has_upload_flag = 4;
+
+    // cost :
+    float spent_time = 5;
+    float cpu_usage = 6;
+    int64 memory_usage = 7;
+
+    // details :
+    int64 file_size = 8;
+    UploadedTo uploaded_to = 9;
+}
+message PlaylistDetails {
+    string id = 1;
+    OutputStatus status = 2;
+    Progress output_progress = 3;
+
+    // cost :
+    float spent_time = 5;
+    float cpu_usage = 6;
+    int64 memory_usage = 7;
+
+    // details :
+    int64 directory_size = 8;
+    UploadedTo uploaded_to = 9;
+}
+message ThumbnailDetails{
+    string id = 1;
+    OutputStatus status = 2;
+
+    // details :
+    int64 file_size = 3;
+    // int32 width = 4; TODO
+    // int64 height = 5; TODO
+    UploadedTo uploaded_to = 6;
+}
+message ResourceUsage{
+  float seconds= 1;
+  float used = 2;
+}
+message Progress{
+    int64 total = 1;
+    int64 current = 2;
+}
+enum InputStatus {
+    PREPARATION_DOWNLOAD = 0;
+    DOWNLOADING = 1;
+    DOWNLOADING_FINISHED = 2;
+
+    QUEUING_TO_ANALYZE = 3;
+    ANALYZING = 4;
+    ANALYZING_FINISHED = 5;
+
+    INPUT_REVOKED = 6;
+    INPUT_FAILED = 7;
+}
+message InputDetails {
+    int32 id = 1;
+    InputStatus status = 2;
+    Progress input_progress = 3;
+    OriginalFileInfo file_info = 4;
+}
+
+message RevokeJobsRequest {
+  repeated string tracking_ids = 1;
+}
+message RevokeJobsResponse{
+  repeated RevokeDetails results = 1;
+}
+enum RevokeSignalStatus {
+  REQUEST_NOT_FOUND = 0;
+  REVOKE_SIGNAL_SENT = 1;
+  DURABLE_CANCELLATION_ACCEPTED_SIGNAL_UNAVAILABLE = 2;
+}
+message RevokeDetails{
+    string tracking_id = 1;
+    string reference_id = 2;
+    RevokeSignalStatus has_been_sent = 3;
+}
+
+
+message RevokeOutputsRequest{
+  string tracking_id = 1;
+  repeated int32 playlists_numbers = 2;
+  repeated int32 thumbnails_numbers = 3;
+}
+message RevokeOutputsResponse{
+    // returns gRPC error if tracking_id not found
+    string tracking_id = 1;
+    string reference_id = 2;
+    repeated OutputsToRevoke playlists_to_revoke = 3;
+    repeated OutputsToRevoke thumbnails_to_revoke = 4;
+}
+message OutputsToRevoke{
+  int32 output_number = 1;
+  oneof signal_status {
+     bool signal_has_been_sent = 2;
+     signalFailedReason signal_failed_reason = 3;
+  }
+}
+
+enum signalFailedReason{
+  OUTPUT_NUMBER_IS_INVALID = 0; // when output number is not valid
+  OUTPUT_HAS_BEEN_FAILED = 1; // when output status is OUTPUT_FAILED
+  OUTPUT_HAS_BEEN_UPLOADED = 2; // when output status is UPLOADING_FINISHED
+  OUTPUT_UPLOADING_COULD_NOT_BE_STOPPED = 3; // sometimes when output status is PLAYLIST_UPLOADING
+}
+
+
+enum PlaybackEventType {
+  PLAYBACK_EVENT_UNSPECIFIED = 0;
+  PLAYBACK_STARTED = 1;
+  BUFFERING_STARTED = 2;
+  BUFFERING_ENDED = 3;
+  DECODER_ERROR = 4;
+  PLAYBACK_ENDED = 5;
+}
+
+message StartPlaybackSessionRequest {
+  string tracking_id = 1;
+  string output_id = 2;
+  string client_version = 3;
+}
+
+message StartPlaybackSessionResponse {
+  string session_id = 1;
+  string session_token = 2;
+  string manifest_artifact_id = 3;
+}
+
+message RecordPlaybackEventRequest {
+  string session_id = 1;
+  string session_token = 2;
+  // Caller-generated stable key so network retries do not double count events.
+  string event_id = 3;
+  PlaybackEventType event_type = 4;
+  // Required only for PLAYBACK_STARTED; buffering durations use server time.
+  int64 startup_ms = 5;
+  // Required only for DECODER_ERROR.
+  string error_code = 6;
+  string decoder = 7;
+  string client_version = 8;
+}
+
+message RecordPlaybackEventResponse {
+  bool accepted = 1;
+  bool duplicate = 2;
+  int32 rebuffer_count = 3;
+  int64 total_buffering_ms = 4;
+  int32 decoder_error_count = 5;
+  bool ended = 6;
+}
+
+message GetPlaybackQoEReportRequest {
+  string tracking_id = 1;
+  string output_id = 2;
+}
+
+// CDN delivery query. All timestamps are RFC3339 UTC; empty filters are ignored.
+message DeliveryTelemetryQueryRequest {
+  string tracking_id = 1;
+  string output_id = 2;
+  string session_id = 3;
+  string artifact_id = 4;
+  string source = 5;
+  string edge_region = 6;
+  string cache_status = 7;
+  string asset_version = 8;
+  string delivery_config_id = 9;
+  string start_time = 10;
+  string end_time = 11;
+  // Zero selects the default 300-second window; accepted range is 60..86400.
+  uint32 aggregation_window_seconds = 12;
+  // Zero selects the default 500; maximum is 1000.
+  uint32 limit = 13;
+}
+
+message ObservedDeliveryEvent {
+  string source = 1;
+  string source_event_id = 2;
+  string source_timestamp = 3;
+  string ingested_at = 4;
+  string artifact_id = 5;
+  // The immutable manifest Artifact ID is the manifest version identity.
+  string manifest_version = 6;
+  string asset_version = 7;
+  string delivery_config_id = 8;
+  string session_id = 9;
+  string job_id = 10;
+  string workflow_id = 11;
+  string stage_id = 12;
+  string attempt_id = 13;
+  string edge_region = 14;
+  string cache_status = 15;
+  int32 http_status = 16;
+  bool http_status_available = 17;
+  int64 response_time_ms = 18;
+  bool response_time_available = 19;
+  int64 bytes_sent = 20;
+  bool bytes_sent_available = 21;
+}
+
+message DerivedDeliveryAggregate {
+  string window_start = 1;
+  string window_end = 2;
+  string edge_region = 3;
+  string cache_status = 4;
+  int32 event_count = 5;
+  double average_response_time_ms = 6;
+  int32 response_time_observation_count = 7;
+  int64 bytes_sent = 8;
+  int32 bytes_observation_count = 9;
+  int32 http_error_count = 10;
+  bool bytes_sent_available = 11;
+  bool average_response_time_available = 12;
+  string source = 13;
+  string artifact_id = 14;
+  string manifest_version = 15;
+  string asset_version = 16;
+  string delivery_config_id = 17;
+}
+
+message DeliveryTelemetryCoverage {
+  int32 playback_session_count = 1;
+  int32 sessions_with_player_signals = 2;
+  int32 sessions_without_player_signals = 3;
+  int32 sessions_with_delivery_signals = 4;
+  int32 sessions_without_delivery_signals = 5;
+  int32 delivery_event_count = 6;
+  int32 delivery_events_with_session = 7;
+  int32 delivery_events_without_session = 8;
+  int32 missing_asset_version_count = 9;
+  int32 missing_response_time_count = 10;
+  int32 missing_bytes_count = 11;
+  int32 unknown_cache_outcome_count = 12;
+  bool truncated = 13;
+  int32 missing_http_status_count = 14;
+  int32 missing_edge_region_count = 15;
+  int32 delivery_events_without_attempt = 16;
+  int32 missing_delivery_config_count = 17;
+}
+
+message DeliveryTelemetryReportResponse {
+  string tracking_id = 1;
+  string output_id = 2;
+  uint32 aggregation_window_seconds = 3;
+  // Source records are observed evidence; aggregates are derived projections.
+  repeated ObservedDeliveryEvent observed_events = 4;
+  repeated DerivedDeliveryAggregate derived_aggregates = 5;
+  DeliveryTelemetryCoverage coverage = 6;
+}
+
+message PlaybackQoEReportResponse {
+  string tracking_id = 1;
+  string output_id = 2;
+  string stage_status = 3;
+  int32 session_count = 4;
+  int32 playback_started_count = 5;
+  int64 average_startup_ms = 6;
+  int32 rebuffer_count = 7;
+  int64 total_buffering_ms = 8;
+  int32 decoder_error_count = 9;
+  float buffering_ratio_percent = 10;
+  double total_cpu_seconds = 11;
+  double total_estimated_cost = 12;
+  string cost_currency = 13;
+  string pricing_model_id = 14;
+  bool cost_estimate_complete = 15;
+  int32 priced_attempt_count = 16;
+  int32 total_attempt_count = 17;
+  // False means total_estimated_cost is not a complete aggregate; zero is not a substitute.
+  bool total_estimated_cost_available = 18;
+  // Partial estimate is diagnostic only and may omit attempts with unknown usage.
+  double partial_estimated_cost = 19;
+  bool partial_estimated_cost_available = 20;
+  int32 complete_attempt_count = 21;
+  map<string, int32> missing_cost_dimensions_by_attempt = 22;
+  repeated string excluded_cost_dimensions = 23;
+  repeated string pricing_model_versions = 24;
+}
+
+message ProvisionTenantJobQuotaPolicyRequest {
+  string tenant_id = 1;
+  int32 max_active_jobs = 2;
+  // Required operator rationale; persisted in the immutable audit record.
+  string reason = 3;
+}
+
+message TenantJobQuotaPolicyResponse {
+  string tenant_id = 1;
+  int32 max_active_jobs = 2;
+  int32 policy_version = 3;
+  string updated_at = 4;
+}
+
+message ListTenantJobQuotaPoliciesRequest {
+  // Zero selects the server default (100); maximum is 1000.
+  int32 limit = 1;
+}
+
+message ListTenantJobQuotaPoliciesResponse {
+  repeated TenantJobQuotaPolicyResponse policies = 1;
+}
+
+message ListTenantJobQuotaAuditEventsRequest {
+  // Empty selects all tenants; requires the quota-admin scope.
+  string tenant_id = 1;
+  // Zero selects the server default (100); maximum is 1000.
+  int32 limit = 2;
+}
+
+message TenantJobQuotaAuditEvent {
+  string tenant_id = 1;
+  int32 previous_max_active_jobs = 2;
+  bool previous_limit_available = 3;
+  int32 max_active_jobs = 4;
+  int32 policy_version = 5;
+  string operator_issuer = 6;
+  string operator_subject = 7;
+  string reason = 8;
+  string created_at = 9;
+}
+
+message ListTenantJobQuotaAuditEventsResponse {
+  repeated TenantJobQuotaAuditEvent events = 1;
+}
+
+message GetWebhookDeliveryHistoryRequest {
+  string tracking_id = 1;
+  // Zero selects the server default (50); maximum is 100.
+  int32 limit = 2;
+}
+
+message WebhookDeliveryAttemptEvent {
+  string event_type = 1;
+  string occurred_at = 2;
+  string stage_id = 3;
+  string attempt_id = 4;
+  string delivery_id = 5;
+  int32 http_status = 6;
+  bool http_status_available = 7;
+  string failure_code = 8;
+}
+
+message WebhookDeliveryHistoryResponse {
+  string tracking_id = 1;
+  repeated WebhookDeliveryAttemptEvent events = 2;
+}
+
+ // Capacity operations are restricted to principals with video.capacity.admin.
+message ProvisionCapacityPoolRequest {
+  string pool_id = 1;
+  int32 cpu_capacity_units = 2;
+  optional bool enabled = 3;
+  string pool_kind = 4;
+  string reason = 5;
+}
+message CapacityPoolResponse {
+  string pool_id = 1;
+  string pool_kind = 2;
+  int32 cpu_capacity_units = 3;
+  bool enabled = 4;
+  int32 policy_version = 5;
+  string updated_at = 6;
+}
+message ListCapacityPoolsRequest { int32 limit = 1; }
+message ListCapacityPoolsResponse { repeated CapacityPoolResponse pools = 1; }
+message CapacityPoolAuditEvent {
+  string pool_id = 1;
+  string pool_kind = 2;
+  string operator_issuer = 3;
+  string operator_subject = 4;
+  string reason = 5;
+  int32 previous_cpu_capacity_units = 6;
+  bool previous_capacity_available = 7;
+  bool previous_enabled = 8;
+  bool previous_enabled_available = 9;
+  int32 cpu_capacity_units = 10;
+  bool enabled = 11;
+  int32 policy_version = 12;
+  string created_at = 13;
+}
+message ListCapacityPoolAuditEventsRequest {
+  string pool_id = 1;
+  int32 limit = 2;
+}
+message ListCapacityPoolAuditEventsResponse {
+  repeated CapacityPoolAuditEvent events = 1;
+}
+message ProvisionTenantCapacityPolicyRequest {
+  string tenant_id = 1;
+  int32 max_active_attempts = 2;
+  int32 max_cpu_units = 3;
+  string reason = 4;
+}
+message TenantCapacityPolicyResponse {
+  string tenant_id = 1;
+  int32 max_active_attempts = 2;
+  int32 max_cpu_units = 3;
+  int32 policy_version = 4;
+  string updated_at = 5;
+}
+message ListTenantCapacityPoliciesRequest { int32 limit = 1; }
+message ListTenantCapacityPoliciesResponse {
+  repeated TenantCapacityPolicyResponse policies = 1;
+}
+message TenantCapacityPolicyAuditEvent {
+  string tenant_id = 1;
+  string operator_issuer = 2;
+  string operator_subject = 3;
+  string reason = 4;
+  int32 previous_max_active_attempts = 5;
+  bool previous_attempt_limit_available = 6;
+  int32 previous_max_cpu_units = 7;
+  bool previous_cpu_limit_available = 8;
+  int32 max_active_attempts = 9;
+  int32 max_cpu_units = 10;
+  int32 policy_version = 11;
+  string created_at = 12;
+}
+message ListTenantCapacityPolicyAuditEventsRequest {
+  string tenant_id = 1;
+  int32 limit = 2;
+}
+message ListTenantCapacityPolicyAuditEventsResponse {
+  repeated TenantCapacityPolicyAuditEvent events = 1;
+}
+message ListCapacityReservationsRequest { int32 limit = 1; }
+message CapacityReservationReconciliationItem {
+  string job_id = 1;
+  string workflow_id = 2;
+  string stage_id = 3;
+  string attempt_id = 4;
+  string tenant_id = 5;
+  string pool_id = 6;
+  int32 cpu_units = 7;
+  string lease_owner = 8;
+  string lease_expires_at = 9;
+  string state = 10;
+}
+message ListCapacityReservationsResponse {
+  repeated CapacityReservationReconciliationItem reservations = 1;
+}
+message ReconcileCapacityReservationRequest {
+  string attempt_id = 1;
+  string termination_evidence_reference = 2;
+  string reason = 3;
+}
+message ReconcileCapacityReservationResponse {
+  string attempt_id = 1;
+  string state = 2;
+  string released_at = 3;
+  string termination_evidence_sha256 = 4;
+}
+
+
+// Tenant-owned creative Project and immutable revision API.
+// Names and sort order are presentation metadata; IDs and revision snapshots are stable.
+message CreateCreativeProjectRequest {
+  string name = 1;
+  string project_id = 2;
+}
+message GetCreativeProjectRequest { string project_id = 1; }
+message ListCreativeProjectsRequest {
+  // Zero selects the server default (100); maximum is 1000.
+  int32 limit = 1;
+}
+message CreativeProjectResponse {
+  string id = 1;
+  string tenant_id = 2;
+  string name = 3;
+  string created_at = 4;
+  string updated_at = 5;
+  int32 latest_revision_number = 6;
+}
+message ListCreativeProjectsResponse {
+  repeated CreativeProjectResponse projects = 1;
+}
+message CreateCreativeProjectRevisionRequest {
+  string project_id = 1;
+  // JSON object; canonicalized and validated by the repository.
+  string content_json = 2;
+}
+message GetCreativeProjectRevisionRequest {
+  string project_id = 1;
+  int32 revision_number = 2;
+}
+message ListCreativeProjectRevisionsRequest {
+  string project_id = 1;
+  // Zero selects the server default (100); maximum is 1000.
+  int32 limit = 2;
+}
+message CreativeProjectRevisionResponse {
+  string id = 1;
+  string project_id = 2;
+  string tenant_id = 3;
+  int32 revision_number = 4;
+  string content_json = 5;
+  string content_sha256 = 6;
+  string created_at = 7;
+}
+message CreativeProjectRevisionSummary {
+  string id = 1;
+  string project_id = 2;
+  string tenant_id = 3;
+  int32 revision_number = 4;
+  string content_sha256 = 5;
+  string created_at = 6;
+}
+message ListCreativeProjectRevisionsResponse {
+  repeated CreativeProjectRevisionSummary revisions = 1;
+}
+message CreateCreativeSceneRequest {
+  string project_id = 1;
+  string name = 2;
+  int32 sort_order = 3;
+  string scene_id = 4;
+}
+message CreateCreativeShotRequest {
+  string project_id = 1;
+  string scene_id = 2;
+  string name = 3;
+  int32 sort_order = 4;
+  string shot_id = 5;
+}
+message CreateCreativeCharacterRequest {
+  string project_id = 1;
+  string name = 2;
+  int32 sort_order = 3;
+  string character_id = 4;
+}
+message CreateCreativeAssetRequest {
+  string project_id = 1;
+  string artifact_id = 2;
+  string name = 3;
+  string asset_type = 4;
+  int32 sort_order = 5;
+  string asset_id = 6;
+}
+message CreativeProjectEntity {
+  string id = 1;
+  string project_id = 2;
+  string tenant_id = 3;
+  string name = 4;
+  int32 sort_order = 5;
+  string scene_id = 6;
+  string artifact_id = 7;
+  string source_job_id = 8;
+  string asset_type = 9;
+  string content_sha256 = 10;
+  string media_type = 11;
+  int64 size_bytes = 12;
+  string created_at = 13;
+  string updated_at = 14;
+}
+message CreativeProjectEntityResponse {
+  CreativeProjectEntity entity = 1;
+}
+message ListCreativeProjectEntitiesRequest {
+  string project_id = 1;
+  // Zero selects the server default (500); maximum is 1000 per entity type.
+  int32 limit = 2;
+}
+message ListCreativeProjectEntitiesResponse {
+  repeated CreativeProjectEntity scenes = 1;
+  repeated CreativeProjectEntity shots = 2;
+  repeated CreativeProjectEntity characters = 3;
+  repeated CreativeProjectEntity assets = 4;
+}
+
+message UpdateCreativeProjectEntityRequest {
+  string project_id = 1;
+  // One of: scene, shot, character, asset.
+  string entity_type = 2;
+  string entity_id = 3;
+  string name = 4;
+  int32 sort_order = 5;
+  bool update_name = 6;
+  bool update_sort_order = 7;
+}
