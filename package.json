@@ -1,0 +1,12 @@
+{
+  "name": "lantern-shallows-recorder",
+  "version": "0.1.0",
+  "description": "Frame-exact 1080p60 recorder and scripted-playthrough director for DOM + WebGL pages: virtual clock, CDP capture, step-locked Web Audio.",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "check": "node --check tools/cdp.mjs && node --check tools/run.mjs && node --check tools/inject.js && node --check tools/lib.js && node --check tools/scenario.js && python3 -m py_compile tools/assemble.py tools/contact_sheet.py"
+  },
+  "keywords": ["webgl", "three.js", "video-recording", "headless-chrome", "chrome-devtools-protocol", "web-audio", "screen-capture"]
+}

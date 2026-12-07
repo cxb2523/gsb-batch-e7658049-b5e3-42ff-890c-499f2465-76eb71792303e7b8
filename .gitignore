@@ -1,0 +1,10 @@
+# the page being recorded and every render stay local
+page/
+out/
+node_modules/
+__pycache__/
+.DS_Store
+*.mp4
+*.mkv
+*.wav
+*.h264
