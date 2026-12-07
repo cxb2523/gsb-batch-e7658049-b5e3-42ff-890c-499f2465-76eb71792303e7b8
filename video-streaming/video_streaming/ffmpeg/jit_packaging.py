@@ -9,7 +9,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from collections import deque
 import math
-import fcntl
+try:
+    import fcntl  # POSIX advisory file locks
+except ImportError:  # pragma: no cover - Windows verification hosts
+    fcntl = None
+    import msvcrt
 import hashlib
 import json
 import os
@@ -89,23 +93,57 @@ class AtomicPackageCache:
         return self.root / key, self.root / (key + ".lock")
 
     def _locked(self, lock_path: Path):
+        lock_timeout = self.lock_timeout_seconds
+
         class Lock:
             def __enter__(inner):
                 inner.handle = lock_path.open("a+b")
-                deadline = time.monotonic() + self.lock_timeout_seconds
+                deadline = time.monotonic() + lock_timeout
+                if fcntl is not None:
+                    while True:
+                        try:
+                            fcntl.flock(inner.handle.fileno(),
+                                        fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            return inner
+                        except BlockingIOError:
+                            if time.monotonic() >= deadline:
+                                inner.handle.close()
+                                raise TimeoutError(
+                                    "timed out waiting for package cache lock")
+                            time.sleep(0.02)
+                # Windows has no flock(2); lock one byte of the lock file with
+                # msvcrt. The region lock is per file handle and serializes
+                # threads and processes sharing the cache root.
+                inner.handle.seek(0)
                 while True:
                     try:
-                        fcntl.flock(inner.handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        msvcrt.locking(
+                            inner.handle.fileno(), msvcrt.LK_NBLCK, 1
+                        )
                         return inner
-                    except BlockingIOError:
+                    except OSError:
                         if time.monotonic() >= deadline:
                             inner.handle.close()
-                            raise TimeoutError("timed out waiting for package cache lock")
+                            raise TimeoutError(
+                                "timed out waiting for package cache lock")
                         time.sleep(0.02)
 
             def __exit__(inner, *_):
-                fcntl.flock(inner.handle.fileno(), fcntl.LOCK_UN)
-                inner.handle.close()
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(inner.handle.fileno(), fcntl.LOCK_UN)
+                    else:
+                        inner.handle.seek(0)
+                        try:
+                            msvcrt.locking(
+                                inner.handle.fileno(), msvcrt.LK_UNLCK, 1
+                            )
+                        except OSError:
+                            # The handle is closing anyway; never mask the
+                            # original build/validation exception.
+                            pass
+                finally:
+                    inner.handle.close()
         return Lock()
 
     @staticmethod

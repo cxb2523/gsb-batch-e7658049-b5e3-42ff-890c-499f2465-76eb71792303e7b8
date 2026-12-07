@@ -2,11 +2,19 @@
 
 import math
 import re
-import resource
+
+try:
+    import resource  # POSIX resource usage
+except ImportError:  # pragma: no cover - Windows verification hosts
+    resource = None
 
 
 def capture_child_cpu_seconds():
     """Snapshot process-child CPU time; Celery prefork workers isolate tasks."""
+    if resource is None:
+        # CPU accounting is a metrics enhancement; absence must not break
+        # packaging on platforms without the POSIX resource module.
+        return 0.0
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     return float(usage.ru_utime + usage.ru_stime)
 

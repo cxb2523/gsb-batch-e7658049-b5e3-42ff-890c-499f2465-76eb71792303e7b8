@@ -220,3 +220,64 @@ path was not faster than the pre-packaged cold path in this run. The report's
 storage byte-hours remain a modeled workload, not measured provider billing.
 
 This artifact is a reproducible CI regression signal, not the five-run representative-corpus gate above. It does not establish multi-rendition behavior, real player compatibility, DRM, long-duration sync, network transfer savings, object-store economics or production suitability. The conventional pre-packaged path remains the production path.
+
+
+## Production playlist-task integration (2026-12-08 follow-up)
+
+The experimental cache primitives in
+`video_streaming/ffmpeg/jit_packaging.py` are now wired into the production
+`CreatePlaylistMixin.initial_protocol` path through
+`video_streaming/ffmpeg/playlist_cache.py` and the `create_playlist` Celery
+task. The integration preserves the historical `ffmpeg_streaming` protocol
+object as the return value: a successful cache lookup is carried on
+`protocol.jit_cache_package`, and the task materializes the immutable cache
+entry into the attempt-scoped output directory under the request-derived
+manifest filename before running the existing production validation and
+upload gates. When the attribute is absent/`None`, the task runs the original
+`ffmpeg_streaming` encode-and-package sequence unchanged.
+
+Cache keys are the existing `PackageIdentity` SHA-256 over asset id/version,
+the source file's SHA-256 content digest, the output protocol (`hls`/`dash`),
+a stable quality/encoding configuration fingerprint (`profile_version`), the
+packaging recipe version, DRM profile/key version, and the positive-integer
+segment duration. A digest or configuration change therefore creates a new
+key directory; old immutable entries are never overwritten. Concurrent
+requests for one key coordinate on the cache's per-key advisory lock and
+double-check the published entry, so exactly one `-c copy` build runs and
+waiters receive the complete package as a warm hit.
+
+The copy recipe remains the hard no-reencode boundary
+(`ffmpeg_copy_command` with `-c copy`). For HLS the single media playlist
+emitted by FFmpeg is wrapped into a VOD master referencing a stable child
+rendition so the package also passes the production
+`validate_package`/`publish_package` master-playlist gate; DASH output is
+used as emitted. Every cache candidate passes `validate_package_files` and
+the production structural validator before atomic publication.
+
+The cache path is skipped, and the conventional `ffmpeg_streaming` path is
+used, when caching is disabled, the protocol is not HLS/DASH, DRM is not
+`clear`, the segment duration is invalid, the source is missing/empty or its
+codecs are not stream-copyable into CMAF, or the copy build/timing/validation
+fails. Failed builds remove their staging directory in
+`AtomicPackageCache.get_or_create`'s `finally` (and abandoned `.tmp-*`
+directories are reclaimed under the key lock), so no half-built directory is
+left under the cache root. New settings (`JIT_PLAYLIST_CACHE_ENABLED`,
+`JIT_PLAYLIST_CACHE_DIR`, `JIT_PLAYLIST_SEGMENT_SECONDS`,
+`JIT_PLAYLIST_COPY_TIMEOUT_SECONDS`,
+`JIT_PLAYLIST_CACHE_LOCK_TIMEOUT_SECONDS`) default to enabled with a cache
+root under `TMP_PROCESSED_DIR/jit-cmaf-cache`.
+
+Coverage is added in `video-streaming/tests/test_create_playlist_cache.py`:
+same-key concurrency builds once and all eight callers receive complete
+manifests; a packager error falls back to the legacy protocol with no
+cache-root directories or `.tmp-*` residue (plus a real-FFmpeg test proving
+the legacy `ffmpeg_streaming` command yields a validated playable HLS
+package); a changed source digest and a changed profile fingerprint produce
+independent directories while the old entry survives; and `cbcs` DRM or
+segment duration `0`/`-1` are rejected before any build and fall back. The
+real-FFmpeg cases also exercise the genuine `-c copy` HLS/DASH cache flow,
+materialization and production validation. On the authoring Windows host
+these tests were run with the imageio-ffmpeg binary; the Linux CI lane is the
+authoritative runtime for the POSIX process supervision and generated gRPC
+modules. This follow-up does not change the earlier benchmark conclusions
+about TTFB, multi-rendition encoding, DRM, or provider billing.

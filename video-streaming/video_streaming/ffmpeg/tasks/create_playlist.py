@@ -14,6 +14,7 @@ from video_streaming.execution.process_control import (
     run_streaming_process,
 )
 from video_streaming.ffmpeg.package_validation import validate_package
+from video_streaming.ffmpeg import playlist_cache
 from video_streaming.ffmpeg.constants import TASK_DECORATOR_KWARGS
 from video_streaming.workflows.service import get_workflow_repository
 from video_streaming.workflows.domain import AttemptLeaseLost
@@ -65,6 +66,11 @@ def create_playlist(
         request_id: str = None,
         output_id: str = None,
         is_hls: bool = settings.DEFAULT_PLAYLIST_IS_HLS,
+        asset_id: str = None,
+        asset_version: str = None,
+        drm_profile: str = "clear",
+        drm_key_version: str = "none",
+        segment_duration_seconds: int = None,
         **kwargs
         ) -> dict:
     """create an playlist ( HLS or DASH )
@@ -271,98 +277,142 @@ def create_playlist(
                 fragmented=fragmented,
                 custom_qualities=custom_qualities,
                 quality_names=quality_names,
+                asset_id=asset_id,
+                asset_version=asset_version,
+                drm_profile=drm_profile,
+                drm_key_version=drm_key_version,
+                segment_duration_seconds=segment_duration_seconds,
             )
 
             lease_heartbeat.assert_owned()
-            representations = list(playlist.reps)
-            if is_hls:
-                manifest_stem = os.path.splitext(
-                    os.path.basename(output_path)
-                )[0]
-                expected_renditions = [
-                    "{}_{}p.m3u8".format(manifest_stem, rep.size.height)
-                    for rep in representations
-                ]
+            cached_package = getattr(playlist, "jit_cache_package", None)
+            if cached_package is not None:
+                # JIT CMAF copy-cache path: initial_protocol already
+                # populated/validated an immutable cache entry with -c copy
+                # (or served a warm hit). Materialize it into this attempt's
+                # directory under the requested manifest name so the shared
+                # validation/publication and upload contracts are unchanged.
+                # No encoder or packaging FFmpeg process runs for this output.
+                expected_renditions = (
+                    playlist_cache.materialize_cached_package(
+                        cached_package,
+                        directory=directory,
+                        output_path=output_path,
+                    )
+                )
+                lease_heartbeat.assert_owned()
+                validation_report = validate_package(
+                    directory=directory,
+                    manifest_path=output_path,
+                    package_type="hls" if is_hls else "dash",
+                    # Adopt the package's actual rendition ids/names below;
+                    # the cache entry was built from a single copy rendition.
+                    expected_renditions=None,
+                    ffprobe_bin_path=settings.FFPROBE_BIN_PATH,
+                    metadata_probe_timeout_seconds=(
+                        settings.PACKAGE_METADATA_PROBE_TIMEOUT_SECONDS
+                    ),
+                    should_cancel=lambda: (
+                        self.is_forced_to_stop(request_id)
+                        or self.is_output_forced_to_stop(request_id, output_id)
+                    ),
+                    on_usage=record_process_usage,
+                )
+                validation_report.require_valid()
+                expected_renditions = list(
+                    validation_report.actual_renditions or expected_renditions
+                )
+                validation_payload = validation_report.as_dict()
             else:
-                expected_renditions = [
-                    str(index) for index, _ in enumerate(representations)
-                ]
+                representations = list(playlist.reps)
+                if is_hls:
+                    manifest_stem = os.path.splitext(
+                        os.path.basename(output_path)
+                    )[0]
+                    expected_renditions = [
+                        "{}_{}p.m3u8".format(manifest_stem, rep.size.height)
+                        for rep in representations
+                    ]
+                else:
+                    expected_renditions = [
+                        str(index) for index, _ in enumerate(representations)
+                    ]
 
-            # Let the library prepare HLS/DASH output paths and master
-            # playlists, but do not delegate process ownership to its internal
-            # monitor thread. The shared process supervisor owns timeout,
-            # cancellation, process-tree termination and callback failures.
-            playlist.output(output_path, run_command=False)
-            ffmpeg_callback = FfmpegCallback(
-                task=self,
-                task_id=self.request.id.__str__(),
-                output_id=output_id,
-                request_id=request_id,
-                on_progress=lease_heartbeat.on_progress,
-            )
-            duration_seconds = 0.0
-            current_seconds = 0.0
+                # Let the library prepare HLS/DASH output paths and master
+                # playlists, but do not delegate process ownership to its internal
+                # monitor thread. The shared process supervisor owns timeout,
+                # cancellation, process-tree termination and callback failures.
+                playlist.output(output_path, run_command=False)
+                ffmpeg_callback = FfmpegCallback(
+                    task=self,
+                    task_id=self.request.id.__str__(),
+                    output_id=output_id,
+                    request_id=request_id,
+                    on_progress=lease_heartbeat.on_progress,
+                )
+                duration_seconds = 0.0
+                current_seconds = 0.0
 
-            def report_progress(line, process):
-                nonlocal duration_seconds, current_seconds
-                duration_match = re.search(
-                    r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)",
-                    line,
-                )
-                current_match = re.search(
-                    r"\btime=(\d+):(\d+):(\d+(?:\.\d+)?)",
-                    line,
-                )
-                if duration_match:
-                    hours, minutes, seconds = duration_match.groups()
-                    duration_seconds = (
-                        int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+                def report_progress(line, process):
+                    nonlocal duration_seconds, current_seconds
+                    duration_match = re.search(
+                        r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)",
+                        line,
                     )
-                if current_match:
-                    hours, minutes, seconds = current_match.groups()
-                    current_seconds = (
-                        int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+                    current_match = re.search(
+                        r"\btime=(\d+):(\d+):(\d+(?:\.\d+)?)",
+                        line,
                     )
-                ffmpeg_callback.progress(
-                    line,
-                    duration_seconds,
-                    current_seconds,
-                    max(0.0, duration_seconds - current_seconds),
-                    process,
+                    if duration_match:
+                        hours, minutes, seconds = duration_match.groups()
+                        duration_seconds = (
+                            int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+                        )
+                    if current_match:
+                        hours, minutes, seconds = current_match.groups()
+                        current_seconds = (
+                            int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+                        )
+                    ffmpeg_callback.progress(
+                        line,
+                        duration_seconds,
+                        current_seconds,
+                        max(0.0, duration_seconds - current_seconds),
+                        process,
+                    )
+
+                command = shlex.split(
+                    command_builder(settings.FFMPEG_BIN_PATH, playlist)
+                )
+                run_streaming_process(
+                    command,
+                    timeout_seconds=settings.FFMPEG_PLAYLIST_TIMEOUT_SECONDS,
+                    on_line=report_progress,
+                    should_cancel=lambda: (
+                        self.is_forced_to_stop(request_id)
+                        or self.is_output_forced_to_stop(request_id, output_id)
+                    ),
+                    on_usage=record_process_usage,
                 )
 
-            command = shlex.split(
-                command_builder(settings.FFMPEG_BIN_PATH, playlist)
-            )
-            run_streaming_process(
-                command,
-                timeout_seconds=settings.FFMPEG_PLAYLIST_TIMEOUT_SECONDS,
-                on_line=report_progress,
-                should_cancel=lambda: (
-                    self.is_forced_to_stop(request_id)
-                    or self.is_output_forced_to_stop(request_id, output_id)
-                ),
-                on_usage=record_process_usage,
-            )
-
-            lease_heartbeat.assert_owned()
-            validation_report = validate_package(
-                directory=directory,
-                manifest_path=output_path,
-                package_type="hls" if is_hls else "dash",
-                expected_renditions=expected_renditions,
-                ffprobe_bin_path=settings.FFPROBE_BIN_PATH,
-                metadata_probe_timeout_seconds=(
-                    settings.PACKAGE_METADATA_PROBE_TIMEOUT_SECONDS
-                ),
-                should_cancel=lambda: (
-                    self.is_forced_to_stop(request_id)
-                    or self.is_output_forced_to_stop(request_id, output_id)
-                ),
-                on_usage=record_process_usage,
-            )
-            validation_report.require_valid()
-            validation_payload = validation_report.as_dict()
+                lease_heartbeat.assert_owned()
+                validation_report = validate_package(
+                    directory=directory,
+                    manifest_path=output_path,
+                    package_type="hls" if is_hls else "dash",
+                    expected_renditions=expected_renditions,
+                    ffprobe_bin_path=settings.FFPROBE_BIN_PATH,
+                    metadata_probe_timeout_seconds=(
+                        settings.PACKAGE_METADATA_PROBE_TIMEOUT_SECONDS
+                    ),
+                    should_cancel=lambda: (
+                        self.is_forced_to_stop(request_id)
+                        or self.is_output_forced_to_stop(request_id, output_id)
+                    ),
+                    on_usage=record_process_usage,
+                )
+                validation_report.require_valid()
+                validation_payload = validation_report.as_dict()
         lease_heartbeat.assert_owned()
         workflow_repository.complete_processing_attempt(
             job_id=request_id,

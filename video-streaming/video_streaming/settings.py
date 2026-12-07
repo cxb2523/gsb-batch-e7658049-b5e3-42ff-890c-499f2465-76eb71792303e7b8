@@ -314,6 +314,43 @@ PACKAGE_METADATA_PROBE_TIMEOUT_SECONDS = env_config.get(
     cast=int)
 
 ##################################################
+#    JIT CMAF copy-package cache                  #
+##################################################
+
+# Wire the immutable AtomicPackageCache into CreatePlaylistMixin. The cache
+# stores only -c copy packages of already-encoded sources; every failure or
+# unsupported input transparently falls back to ffmpeg_streaming packaging.
+JIT_PLAYLIST_CACHE_ENABLED = env_config.get(
+    "JIT_PLAYLIST_CACHE_ENABLED", default=True, cast=bool)
+
+# Empty selects <TMP_PROCESSED_DIR>/jit-cmaf-cache (or the system temp dir).
+JIT_PLAYLIST_CACHE_DIR = env_config.get(
+    "JIT_PLAYLIST_CACHE_DIR", default="", cast=str)
+
+# Default HLS/DASH segment duration used in the cache identity and the
+# -c copy packaging command. Per-request values override this.
+JIT_PLAYLIST_SEGMENT_SECONDS = env_config.get(
+    "JIT_PLAYLIST_SEGMENT_SECONDS", default=4, cast=int)
+if JIT_PLAYLIST_SEGMENT_SECONDS < 1:
+    raise ValueError(
+        "JIT_PLAYLIST_SEGMENT_SECONDS must be a positive integer")
+
+# Wall budget for one copy packaging subprocess (copy is far cheaper than an
+# encode; this only bounds pathological disk/IO stalls).
+JIT_PLAYLIST_COPY_TIMEOUT_SECONDS = env_config.get(
+    "JIT_PLAYLIST_COPY_TIMEOUT_SECONDS", default=300, cast=int)
+if JIT_PLAYLIST_COPY_TIMEOUT_SECONDS <= 0:
+    raise ValueError(
+        "JIT_PLAYLIST_COPY_TIMEOUT_SECONDS must be greater than zero")
+
+# Max wait for a per-key cache lock held by another packaging request.
+JIT_PLAYLIST_CACHE_LOCK_TIMEOUT_SECONDS = env_config.get(
+    "JIT_PLAYLIST_CACHE_LOCK_TIMEOUT_SECONDS", default=120.0, cast=float)
+if JIT_PLAYLIST_CACHE_LOCK_TIMEOUT_SECONDS <= 0:
+    raise ValueError(
+        "JIT_PLAYLIST_CACHE_LOCK_TIMEOUT_SECONDS must be greater than zero")
+
+##################################################
 #    Durable workflow database                  #
 ##################################################
 
