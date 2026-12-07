@@ -97,6 +97,47 @@ while (!synth.atEnd) {
 synth.close();
 ```
 
+### Track & Channel Control State
+
+`AdlMidiCore` keeps a queryable playback-control state for track options and
+the 16 MIDI channels. Settings are recorded in JS and pushed to libADLMIDI as
+a fully resolved configuration, so the read-back always matches what the
+engine is doing:
+
+```javascript
+import { TrackOption } from 'libadlmidi-js/nuked';
+
+synth.loadMidi(songData);
+
+// Track options: TrackOption.ON (1) | TrackOption.OFF (2) | TrackOption.SOLO (3)
+synth.setTrackOptions(0, TrackOption.OFF);      // mute track 0 -> returns true
+synth.getTrackOptions(0);                       // TrackOption.OFF (2)
+synth.setTrackOptions(2, TrackOption.SOLO);     // solo track 2: all others muted
+synth.getPlaybackState();
+// { trackCount, soloTrack: 2,
+//   tracks: [{ index, option, enabled, solo, effectiveMuted }, ...],
+//   channels: [true, ...16 booleans] }
+
+// Solo follows libADLMIDI TrackOption semantics: cancelling solo with ON on
+// the soloed track restores every track's own previous enable/mute choice.
+synth.setTrackOptions(2, TrackOption.ON);
+
+// MIDI channels are a fixed 0-15 domain; choices persist across song loads.
+synth.setChannelEnabled(9, false);
+synth.getChannelEnabled(9);                    // false
+
+// Re-dispatch the whole current state (also done automatically by
+// loadMidi, seek, rewind and selectSongNum after a position/song change).
+synth.applyPlaybackState();
+```
+
+Loading a new MIDI file rebuilds the song-local track state from the new
+track count (all tracks enabled, old solo records cleared — previous track
+settings never carry over), while the channel state keeps its default
+all-enabled semantics unless explicitly changed. Out-of-range track/channel
+indices make the setters return `false` (and the getters return `null`)
+instead of throwing.
+
 ### Slim Builds (No Embedded Banks)
 
 For smaller bundles, use slim variants and load banks at runtime:

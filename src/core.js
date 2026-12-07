@@ -93,6 +93,42 @@ export class AdlMidiCore {
         this._audioBufferPtr = null;
         /** @private @type {number|undefined} */
         this._defaultEmulator = undefined;
+
+        /**
+         * User enable/mute preference for each track of the currently loaded
+         * song. Song-local indices; rebuilt from the new track count on every
+         * loadMidi/selectSongNum so settings never carry over between songs.
+         * @private
+         * @type {boolean[]}
+         */
+        this._trackEnabled = [];
+
+        /**
+         * Number of tracks in the currently loaded song (0 before any load).
+         * @private
+         * @type {number}
+         */
+        this._trackCount = 0;
+
+        /**
+         * Index of the track currently in solo mode, or null when no solo is
+         * active. Solo is a JS-side logical state: while set, every other
+         * track is effectively muted and the tracks' own preferences are
+         * preserved so cancelling solo restores them. Cleared on song switch.
+         * @private
+         * @type {number|null}
+         */
+        this._soloTrack = null;
+
+        /**
+         * Enable state of the 16 fixed MIDI channels (0-15). Unlike track
+         * indices, MIDI channels are a global domain, so explicit channel
+         * choices keep their meaning across song loads and are re-asserted
+         * on the freshly opened player context. Defaults to all enabled.
+         * @private
+         * @type {Uint8Array}
+         */
+        this._channelEnabled = new Uint8Array(16).fill(1);
     }
 
     /**
@@ -704,6 +740,13 @@ export class AdlMidiCore {
     /**
      * Load a MIDI file from data.
      *
+     * On success the song-local track control state is rebuilt from the new
+     * file's track count: every track starts enabled and any solo record from
+     * the previous song is cleared (track settings never carry over). The
+     * fixed 16-channel enable state is retained (channels are a global MIDI
+     * domain) and the full control state is re-applied to the newly loaded
+     * player so the engine and the queryable state stay in sync.
+     *
      * @param {ArrayBuffer|Uint8Array} data - MIDI file data
      * @returns {boolean} True if successful
      */
@@ -717,6 +760,13 @@ export class AdlMidiCore {
         const result = this._module._adl_openData(this._player, ptr, bytes.length);
 
         this._module._free(ptr);
+
+        if (result === 0) {
+            const trackCount = this._module._adl_trackCount(this._player);
+            this._resetTrackState(trackCount);
+            this.applyPlaybackState();
+        }
+
         return result === 0;
     }
 
@@ -828,19 +878,31 @@ export class AdlMidiCore {
     /**
      * Seek to a position.
      *
+     * After the position jump the current track/channel control state is
+     * re-dispatched to the synthesizer so mute and solo settings remain in
+     * effect (the sequencer re-syncs its track state during a seek).
+     *
      * @param {number} seconds - Position in seconds
+     * @returns {boolean} True if the control state was re-applied successfully
      */
     seek(seconds) {
         this._ensurePlayer();
         this._module._adl_positionSeek(this._player, seconds);
+        return this.applyPlaybackState();
     }
 
     /**
      * Rewind to the beginning.
+     *
+     * As with {@link seek}, the current track/channel control state is
+     * re-dispatched after the rewind so mute and solo survive the jump.
+     *
+     * @returns {boolean} True if the control state was re-applied successfully
      */
     rewind() {
         this._ensurePlayer();
         this._module._adl_positionRewind(this._player);
+        return this.applyPlaybackState();
     }
 
     /**
@@ -906,11 +968,20 @@ export class AdlMidiCore {
     /**
      * Select a song number for multi-song MIDI files.
      *
+     * Switching songs changes the set of tracks, so the song-local track
+     * state is rebuilt from the new song's track count and any solo record
+     * from the previous song is cleared. The channel state is retained and
+     * the full control state is re-applied after the switch.
+     *
      * @param {number} num - Song number (0-based)
+     * @returns {boolean} True if the control state was re-applied successfully
      */
     selectSongNum(num) {
         this._ensurePlayer();
         this._module._adl_selectSongNum(this._player, num);
+        const trackCount = this._module._adl_trackCount(this._player);
+        this._resetTrackState(trackCount);
+        return this.applyPlaybackState();
     }
 
     /**
@@ -933,30 +1004,409 @@ export class AdlMidiCore {
         return this._module._adl_trackCount(this._player);
     }
 
+    // =========================================================================
+    // Playback Control State (track options + channel enablement)
+    // =========================================================================
+    //
+    // The WASM build only exposes one-shot setters for track options and
+    // channel enablement (there are no getters), and libADLMIDI's native
+    // SOLO handling is sticky: cancelling solo on the soloed track does not
+    // restore the tracks it muted. AdlMidiCore therefore keeps the queryable
+    // state below as the single source of truth and pushes an explicit, fully
+    // resolved configuration to the engine whenever the state changes or the
+    // playback position/song changes.
+
     /**
-     * Set track options (enable, mute, or solo).
-     * Use the TrackOption enum: TrackOption.ON (1), TrackOption.OFF (2), TrackOption.SOLO (3).
-     * Note: Passing 0 is a silent no-op that returns true without changing state.
+     * Rebuild the song-local track control state for a newly loaded song.
      *
-     * @param {number} track - Track index
-     * @param {number} options - Track option from TrackOption enum
-     * @returns {boolean} True if successful
+     * Every track starts enabled with no active solo; previous track mutes
+     * and solo records are discarded so they cannot leak onto the new song.
+     *
+     * @private
+     * @param {number} trackCount - Track count reported by the engine
      */
-    setTrackOptions(track, options) {
-        this._ensurePlayer();
-        return this._module._adl_setTrackOptions(this._player, track, options) === 0;
+    _resetTrackState(trackCount) {
+        const count = Number.isInteger(trackCount) && trackCount > 0 ? trackCount : 0;
+        this._trackCount = count;
+        this._trackEnabled = Array.from({ length: count }, () => true);
+        this._soloTrack = null;
     }
 
     /**
-     * Enable or disable a MIDI channel.
+     * Validate a song-local track index.
+     *
+     * @private
+     * @param {unknown} track
+     * @returns {boolean}
+     */
+    _isValidTrackIndex(track) {
+        return typeof track === 'number' && Number.isInteger(track)
+            && track >= 0 && track < this._trackCount;
+    }
+
+    /**
+     * Validate a fixed MIDI channel index (0-15).
+     *
+     * @private
+     * @param {unknown} channel
+     * @returns {boolean}
+     */
+    _isValidChannelIndex(channel) {
+        return typeof channel === 'number' && Number.isInteger(channel)
+            && channel >= 0 && channel <= 15;
+    }
+
+    /**
+     * Whether a track is effectively silent under the current state
+     * (its own mute preference or an active solo on another track).
+     *
+     * @private
+     * @param {number} index
+     * @returns {boolean}
+     */
+    _isTrackEffectivelyMuted(index) {
+        if (this._soloTrack !== null) {
+            return index !== this._soloTrack;
+        }
+        return !this._trackEnabled[index];
+    }
+
+    /**
+     * Resolve the explicit TrackOption (ON/OFF) to push to the engine for a
+     * track. Solo is translated into explicit per-track muting so the
+     * restore-on-cancel semantics are owned by this state layer.
+     *
+     * @private
+     * @param {number} index
+     * @returns {number} TrackOption.ON or TrackOption.OFF
+     */
+    _effectiveTrackOption(index) {
+        return this._isTrackEffectivelyMuted(index) ? TrackOption.OFF : TrackOption.ON;
+    }
+
+    /**
+     * Push the resolved track options for every track to the WASM engine.
+     *
+     * @private
+     * @returns {boolean} True if every engine call succeeded
+     */
+    _dispatchTrackOptions() {
+        let ok = true;
+        for (let i = 0; i < this._trackCount; i++) {
+            const rc = this._module._adl_setTrackOptions(
+                this._player, i, this._effectiveTrackOption(i)
+            );
+            if (rc !== 0) {
+                ok = false;
+            }
+        }
+        return ok;
+    }
+
+    /**
+     * Push the 16 channel enable flags to the WASM engine.
+     *
+     * @private
+     * @returns {boolean} True if every engine call succeeded
+     */
+    _dispatchChannelStates() {
+        let ok = true;
+        for (let channel = 0; channel < 16; channel++) {
+            const rc = this._module._adl_setChannelEnabled(
+                this._player, channel, this._channelEnabled[channel] === 1 ? 1 : 0
+            );
+            if (rc !== 0) {
+                ok = false;
+            }
+        }
+        return ok;
+    }
+
+    /**
+     * Batch-apply the current track options and channel enable state to the
+     * synthesizer.
+     *
+     * Call this after a position jump (seek/rewind) or a song switch when the
+     * control state needs to be re-issued; {@link seek}, {@link rewind},
+     * {@link loadMidi} and {@link selectSongNum} already call it internally.
+     * It is also useful after swapping the underlying player/module.
+     *
+     * @returns {boolean} True if all state was dispatched successfully
+     */
+    applyPlaybackState() {
+        this._ensurePlayer();
+        const tracksOk = this._dispatchTrackOptions();
+        const channelsOk = this._dispatchChannelStates();
+        return tracksOk && channelsOk;
+    }
+
+    /**
+     * Alias for {@link applyPlaybackState} — batch re-dispatch the current
+     * track options and channel enable state to the synthesizer.
+     *
+     * @returns {boolean} True if all state was dispatched successfully
+     */
+    applyControlState() {
+        return this.applyPlaybackState();
+    }
+
+    /**
+     * Reset all playback control state to defaults (every track enabled, no
+     * solo, all 16 channels enabled) and apply it to the engine.
+     *
+     * @returns {boolean} True if the default state was applied successfully
+     */
+    resetPlaybackState() {
+        this._ensurePlayer();
+        this._resetTrackState(this._trackCount);
+        this._channelEnabled.fill(1);
+        return this.applyPlaybackState();
+    }
+
+    /**
+     * Set track options (enable, mute, or solo) and record the state so it
+     * can be read back with {@link getTrackOptions}.
+     *
+     * TrackOption semantics match libADLMIDI:
+     * - {@link TrackOption.ON} (1): enable the track; cancels a solo on it.
+     * - {@link TrackOption.OFF} (2): mute the track; cancels a solo on it.
+     * - {@link TrackOption.SOLO} (3): solo this track — all other tracks are
+     *   muted. Cancelling the solo (ON/OFF on the soloed track) restores each
+     *   track's own previous enable/mute preference.
+     *
+     * Out-of-range track indices and unsupported option values return false
+     * instead of throwing. Passing 0 keeps the legacy silent no-op behavior
+     * and returns true without changing state.
+     *
+     * @param {number} track - Song-local track index (0 to getTrackCount()-1)
+     * @param {number} options - TrackOption.ON (1), TrackOption.OFF (2),
+     *   or TrackOption.SOLO (3)
+     * @returns {boolean} True if the state was valid and applied
+     */
+    setTrackOptions(track, options) {
+        this._ensurePlayer();
+
+        if (!this._isValidTrackIndex(track)) {
+            return false;
+        }
+
+        const option = Number(options);
+
+        // Legacy compatibility: the original wrapper documented option 0 as
+        // a silent no-op that returns true without changing state.
+        if (option === 0) {
+            return true;
+        }
+
+        if (option !== TrackOption.ON
+            && option !== TrackOption.OFF
+            && option !== TrackOption.SOLO) {
+            return false;
+        }
+
+        if (option === TrackOption.SOLO) {
+            // The soloed track must be audible regardless of a prior mute.
+            this._trackEnabled[track] = true;
+            this._soloTrack = track;
+        } else if (option === TrackOption.OFF) {
+            this._trackEnabled[track] = false;
+            if (this._soloTrack === track) {
+                this._soloTrack = null;
+            }
+        } else {
+            this._trackEnabled[track] = true;
+            if (this._soloTrack === track) {
+                this._soloTrack = null;
+            }
+        }
+
+        return this._dispatchTrackOptions();
+    }
+
+    /**
+     * Read back the logical TrackOption of a track.
+     *
+     * For the currently soloed track this returns {@link TrackOption.SOLO};
+     * for a user-muted track {@link TrackOption.OFF}; otherwise
+     * {@link TrackOption.ON}. The stored preference of non-soloed tracks is
+     * preserved while another track is soloed.
+     *
+     * @param {number} track - Track index
+     * @returns {number|null} TrackOption value (1/2/3), or null when the
+     *   track index is out of range
+     */
+    getTrackOptions(track) {
+        if (!this._isValidTrackIndex(track)) {
+            return null;
+        }
+        if (this._soloTrack === track) {
+            return TrackOption.SOLO;
+        }
+        return this._trackEnabled[track] ? TrackOption.ON : TrackOption.OFF;
+    }
+
+    /**
+     * Alias for {@link getTrackOptions}.
+     *
+     * @param {number} track - Track index
+     * @returns {number|null} TrackOption value (1/2/3) or null
+     */
+    getTrackOption(track) {
+        return this.getTrackOptions(track);
+    }
+
+    /**
+     * Query the full control state of one track.
+     *
+     * @param {number} track - Track index
+     * @returns {{index: number, option: number, enabled: boolean, solo: boolean, effectiveMuted: boolean}|null}
+     *   Track state or null for an out-of-range index
+     */
+    getTrackState(track) {
+        if (!this._isValidTrackIndex(track)) {
+            return null;
+        }
+        const enabled = this._trackEnabled[track];
+        const solo = this._soloTrack === track;
+        const option = solo
+            ? TrackOption.SOLO
+            : (enabled ? TrackOption.ON : TrackOption.OFF);
+        return {
+            index: track,
+            option,
+            enabled,
+            solo,
+            effectiveMuted: this._isTrackEffectivelyMuted(track),
+        };
+    }
+
+    /**
+     * Whether a track is effectively audible under the current state.
+     *
+     * @param {number} track - Track index
+     * @returns {boolean|null} True if audible, false if muted/soloed-out,
+     *   or null for an out-of-range index
+     */
+    isTrackEnabled(track) {
+        const state = this.getTrackState(track);
+        return state ? !state.effectiveMuted : null;
+    }
+
+    /**
+     * Whether a track is effectively muted under the current state.
+     *
+     * @param {number} track - Track index
+     * @returns {boolean|null} True if muted, or null for an out-of-range index
+     */
+    isTrackMuted(track) {
+        const state = this.getTrackState(track);
+        return state ? state.effectiveMuted : null;
+    }
+
+    /**
+     * Get a snapshot of the complete queryable playback control state.
+     *
+     * @returns {{
+     *   trackCount: number,
+     *   soloTrack: number|null,
+     *   tracks: Array<{index: number, option: number, enabled: boolean, solo: boolean, effectiveMuted: boolean}>,
+     *   channels: boolean[]
+     * }} A fresh snapshot (the arrays are copies)
+     */
+    getPlaybackState() {
+        const tracks = [];
+        for (let index = 0; index < this._trackCount; index++) {
+            const enabled = this._trackEnabled[index];
+            const solo = this._soloTrack === index;
+            const option = solo
+                ? TrackOption.SOLO
+                : (enabled ? TrackOption.ON : TrackOption.OFF);
+            tracks.push({
+                index,
+                option,
+                enabled,
+                solo,
+                effectiveMuted: this._isTrackEffectivelyMuted(index),
+            });
+        }
+
+        return {
+            trackCount: this._trackCount,
+            soloTrack: this._soloTrack,
+            tracks,
+            channels: Array.from(this._channelEnabled, (value) => value === 1),
+        };
+    }
+
+    /**
+     * Alias for {@link getPlaybackState}.
+     *
+     * @returns {{
+     *   trackCount: number,
+     *   soloTrack: number|null,
+     *   tracks: Array<Object>,
+     *   channels: boolean[]
+     * }} A fresh snapshot of the playback control state
+     */
+    getPlaybackControlState() {
+        return this.getPlaybackState();
+    }
+
+    /**
+     * Enable or disable a MIDI channel (0-15).
+     *
+     * The choice is recorded and can be read back with
+     * {@link getChannelEnabled}; it persists across song loads and is
+     * re-applied by {@link applyPlaybackState} and the seek/rewind/song
+     * switch paths. Out-of-range channels return false instead of throwing.
      *
      * @param {number} channel - MIDI channel (0-15)
      * @param {boolean} enabled - Whether to enable the channel
-     * @returns {boolean} True if successful
+     * @returns {boolean} True if the channel index is valid and the engine accepted it
      */
     setChannelEnabled(channel, enabled) {
         this._ensurePlayer();
-        return this._module._adl_setChannelEnabled(this._player, channel, enabled ? 1 : 0) === 0;
+
+        if (!this._isValidChannelIndex(channel)) {
+            return false;
+        }
+
+        const value = enabled ? 1 : 0;
+        this._channelEnabled[channel] = value;
+        return this._module._adl_setChannelEnabled(this._player, channel, value) === 0;
+    }
+
+    /**
+     * Read back whether a MIDI channel is enabled.
+     *
+     * @param {number} channel - MIDI channel (0-15)
+     * @returns {boolean|null} True/False for a valid channel, or null when
+     *   the channel index is out of range
+     */
+    getChannelEnabled(channel) {
+        if (!this._isValidChannelIndex(channel)) {
+            return null;
+        }
+        return this._channelEnabled[channel] === 1;
+    }
+
+    /**
+     * Alias for {@link getChannelEnabled}.
+     *
+     * @param {number} channel - MIDI channel (0-15)
+     * @returns {boolean|null} Channel enabled state or null
+     */
+    isChannelEnabled(channel) {
+        return this.getChannelEnabled(channel);
+    }
+
+    /**
+     * Get the enable state of all 16 MIDI channels.
+     *
+     * @returns {boolean[]} Fresh array of 16 booleans (true = enabled)
+     */
+    getChannelStates() {
+        return Array.from(this._channelEnabled, (value) => value === 1);
     }
 
     /**
