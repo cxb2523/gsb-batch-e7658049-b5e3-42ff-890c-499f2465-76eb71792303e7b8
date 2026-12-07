@@ -13,6 +13,7 @@ import {
 } from './types';
 import { audioChannels } from './info';
 import { extractFileName } from './utils';
+import { cleanupWebAudioForAudio } from './volume';
 
 let globalRetryConfig: RetryConfig = {
   baseDelay: 1000,
@@ -415,6 +416,9 @@ export const handleAudioError = async (
   } else {
     // Max retries reached or retry disabled
     if (retryConfig.skipOnFailure || globalErrorRecovery.fallbackToNextTrack) {
+      // Release the failed track's Web Audio nodes before moving to the next one
+      cleanupWebAudioForAudio(audio, channelNumber);
+
       // Skip to next track in queue
       channel.queue.shift();
 
@@ -423,7 +427,10 @@ export const handleAudioError = async (
       // eslint-disable-next-line no-console
       playAudioQueue(channelNumber).catch(console.error);
     } else if (!globalErrorRecovery.preserveQueueOnError) {
-      // Clear the entire queue on failure
+      // Clear the entire queue on failure - release all node bindings first
+      channel.queue.forEach((queuedAudio: HTMLAudioElement) => {
+        cleanupWebAudioForAudio(queuedAudio, channelNumber);
+      });
       channel.queue = [];
     }
   }

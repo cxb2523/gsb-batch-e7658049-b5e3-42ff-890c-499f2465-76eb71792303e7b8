@@ -5,26 +5,44 @@
 import {
   ExtendedAudioQueueChannel,
   VolumeConfig,
+  WebAudioConfig,
   FadeType,
   FadeConfig,
   EasingType,
   TimerType,
+  WebAudioNodeSet,
   MAX_CHANNELS
 } from './types';
 import { audioChannels } from './info';
 import {
   shouldUseWebAudio,
   getAudioContext,
-  createWebAudioNodes,
+  acquireWebAudioNodes,
+  connectWebAudioNodes,
   setWebAudioVolume,
   resumeAudioContext,
-  cleanupWebAudioNodes
+  cleanupWebAudioNodes,
+  onWebAudioConfigChange
 } from './web-audio';
 
 // Store active volume transitions to handle interruptions
 const activeTransitions: Map<number, number> = new Map();
 // Track which timer type was used for each channel
 const timerTypes: Map<number, TimerType> = new Map();
+
+/**
+ * Last effective (global-multiplied, clamped) gain applied through the gain
+ * node of each audio element. Used when Web Audio is disabled at runtime so the
+ * element volume fallback can be restored at the same audible level.
+ */
+const lastEffectiveGain: WeakMap<HTMLAudioElement, number> = new WeakMap();
+
+/**
+ * Clamps a volume value into the valid 0-1 range.
+ * @param volume - Raw volume value
+ * @returns Clamped volume
+ */
+const clampVolume = (volume: number): number => Math.max(0, Math.min(1, volume));
 
 /**
  * Global volume multiplier that affects all channels
@@ -525,15 +543,13 @@ const transitionAudioVolume = async (
   // Try to use Web Audio API if available and channel number is provided
   if (channelNumber !== undefined) {
     const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
-    if (channel?.webAudioContext && channel.webAudioNodes) {
-      const nodes = channel.webAudioNodes.get(audio);
-      if (nodes) {
-        // Use Web Audio API for smooth transitions
-        setWebAudioVolume(nodes.gainNode, actualTargetVolume, duration);
-        // Also update the audio element's volume property for consistency
-        audio.volume = actualTargetVolume;
-        return;
-      }
+    // The final duck/priority gain (already multiplied by global volume) is
+    // applied through this channel's gain node bound to the audio element.
+    if (applyGainToAudio(channel, audio, actualTargetVolume, duration)) {
+      // Keep the element volume property in sync as a fallback/consistency
+      // value; the gain node remains the authoritative control while active.
+      audio.volume = clampVolume(actualTargetVolume);
+      return;
     }
   }
 
@@ -625,39 +641,298 @@ export const cancelAllVolumeTransitions = (): void => {
 };
 
 /**
- * Initializes Web Audio API for a specific channel
+ * Ensures the single shared AudioContext is available and running for a
+ * channel, together with its per-element node registry.
+ *
+ * This never throws: when Web Audio is disabled/unsupported, context creation
+ * fails, or resume fails and the context stays suspended, it returns `false`
+ * so every volume path transparently uses the `HTMLAudioElement.volume`
+ * fallback instead of interrupting playback.
+ * @param channelNumber - The channel number to prepare
+ * @returns `true` when the channel may route volume through gain nodes
+ */
+const ensureChannelWebAudio = async (channelNumber: number): Promise<boolean> => {
+  const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
+  if (!channel) return false;
+
+  if (!shouldUseWebAudio()) return false;
+
+  // Already wired to the shared context with a node registry.
+  if (channel.webAudioContext && channel.webAudioNodes) {
+    // The shared context may have become suspended after setup (autoplay policy).
+    if (channel.webAudioContext.state === 'suspended') {
+      await resumeAudioContext(channel.webAudioContext);
+    }
+    return channel.webAudioContext.state !== 'suspended';
+  }
+
+  // getAudioContext() returns the one shared singleton, creating it on first need.
+  const audioContext: AudioContext | null = getAudioContext();
+  if (!audioContext) return false;
+
+  // Resume before playback when the context starts suspended. `resumeAudioContext`
+  // swallows rejection; if the context is still suspended afterwards we degrade
+  // to element volume rather than throwing.
+  if (audioContext.state === 'suspended') {
+    await resumeAudioContext(audioContext);
+  }
+  if (audioContext.state === 'suspended') {
+    return false;
+  }
+
+  channel.webAudioContext = audioContext;
+  channel.webAudioNodes = new Map<HTMLAudioElement, WebAudioNodeSet>();
+  return true;
+};
+
+/**
+ * Binds (or reuses) the unique source/gain group for one audio element in a
+ * channel. Each element is bound to at most one group: repeated acquisition
+ * returns the same nodes and `createMediaElementSource` is never called twice
+ * for the same element. A cached group that was disconnected (e.g. when Web
+ * Audio was disabled) is re-connected here.
+ * @param channel - The channel owning the audio element
+ * @param audio - The audio element to bind
+ * @returns The node set, or null when the channel has no Web Audio context
+ */
+const bindAudioToChannel = (
+  channel: ExtendedAudioQueueChannel,
+  audio: HTMLAudioElement
+): WebAudioNodeSet | null => {
+  if (!channel.webAudioContext || !channel.webAudioNodes) return null;
+
+  const existing: WebAudioNodeSet | undefined = channel.webAudioNodes.get(audio);
+  if (existing) {
+    connectWebAudioNodes(existing, channel.webAudioContext);
+    return existing;
+  }
+
+  // The per-element cache inside web-audio guarantees one group per element.
+  const nodes: WebAudioNodeSet | null = acquireWebAudioNodes(audio, channel.webAudioContext);
+  if (!nodes) return null;
+
+  // Chain source -> gain -> destination (new groups are already chained by the
+  // factory; this also repairs groups disconnected during a config toggle).
+  connectWebAudioNodes(nodes, channel.webAudioContext);
+  channel.webAudioNodes.set(audio, nodes);
+
+  // Initial gain matches the channel volume with the global multiplier applied.
+  const initialVolume: number = clampVolume(channel.volume * globalVolume);
+  lastEffectiveGain.set(audio, initialVolume);
+  setWebAudioVolume(nodes.gainNode, initialVolume);
+
+  return nodes;
+};
+
+/**
+ * Applies a final (already global-multiplied) volume through the channel gain
+ * node bound to the audio element when a binding exists.
+ * @param channel - The channel (may be undefined)
+ * @param audio - The audio element whose binding should receive the gain
+ * @param effectiveVolume - Final volume in the 0-1 range
+ * @param transitionDuration - Optional smooth ramp duration in milliseconds
+ * @returns `true` when Web Audio handled the volume; `false` when the caller
+ *          must apply `HTMLAudioElement.volume` itself
+ */
+const applyGainToAudio = (
+  channel: ExtendedAudioQueueChannel | undefined,
+  audio: HTMLAudioElement,
+  effectiveVolume: number,
+  transitionDuration?: number
+): boolean => {
+  const clampedVolume: number = clampVolume(effectiveVolume);
+  const nodes: WebAudioNodeSet | undefined = channel?.webAudioNodes?.get(audio);
+
+  if (channel?.webAudioContext && nodes) {
+    lastEffectiveGain.set(audio, clampedVolume);
+    setWebAudioVolume(nodes.gainNode, clampedVolume, transitionDuration);
+    return true;
+  }
+  return false;
+};
+
+/**
+ * Computes the final post-global volume for a channel's current audio,
+ * accounting for active ducking. While a configured priority channel still has
+ * queued audio, the priority channel targets `priorityVolume` and every other
+ * channel targets `duckingVolume` (ducking replaces the channel's desired
+ * volume rather than multiplying it). This ensures a track that advances inside
+ * a ducked channel keeps the ducked gain through its new binding.
+ * @param channelNumber - The channel number
+ * @returns Final effective gain in the 0-1 range
+ */
+const computeDesiredEffectiveVolume = (channelNumber: number): number => {
+  const channel: ExtendedAudioQueueChannel | undefined = audioChannels[channelNumber];
+  const baseVolume: number = channel?.volume ?? 1.0;
+  let target: number = baseVolume;
+
+  if (globalVolumeConfig) {
+    const priorityChannel: ExtendedAudioQueueChannel | undefined =
+      audioChannels[globalVolumeConfig.priorityChannel];
+    const duckingActive: boolean = !!priorityChannel && priorityChannel.queue.length > 0;
+
+    if (duckingActive) {
+      target =
+        channelNumber === globalVolumeConfig.priorityChannel
+          ? globalVolumeConfig.priorityVolume
+          : globalVolumeConfig.duckingVolume;
+    }
+  }
+
+  return clampVolume(target * globalVolume);
+};
+
+/**
+ * Prepares Web Audio immediately before an audio element starts playback:
+ * creates/reuses the shared AudioContext, resumes a suspended context (gracefully
+ * degrading to element volume on failure), ensures the current element has its
+ * unique source/gain binding, and syncs the final global/channel/ducking gain
+ * onto the channel gain node. Never throws so playback is never blocked.
+ * @param channelNumber - The channel about to start playback
+ * @internal
+ */
+export const prepareWebAudioForPlayback = async (channelNumber: number): Promise<void> => {
+  const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
+  if (!channel || channel.queue.length === 0) return;
+
+  // When Web Audio is not in use the existing HTMLAudioElement.volume path owns
+  // volume entirely; do not touch element volume here.
+  if (!shouldUseWebAudio()) return;
+
+  try {
+    const ready: boolean = await ensureChannelWebAudio(channelNumber);
+    if (!ready) return; // Resume/creation failed: element-volume fallback handles playback
+
+    const currentAudio: HTMLAudioElement = channel.queue[0];
+    const nodes: WebAudioNodeSet | null = bindAudioToChannel(channel, currentAudio);
+    if (nodes) {
+      const desiredVolume: number = computeDesiredEffectiveVolume(channelNumber);
+      // The gain node is the authoritative control while Web Audio is active.
+      applyGainToAudio(channel, currentAudio, desiredVolume);
+      // Mirror the same final level onto the element volume so the
+      // HTMLAudioElement fallback stays consistent (e.g. before a config
+      // disable tears the chain down).
+      try {
+        currentAudio.volume = desiredVolume;
+      } catch {
+        // Some environments reject volume assignment; the gain still controls output.
+      }
+    }
+  } catch (error) {
+    // Last-resort degradation: Web Audio setup must never break playback.
+    // eslint-disable-next-line no-console
+    console.error('Web Audio playback preparation failed:', error);
+  }
+};
+
+/**
+ * Initializes Web Audio API for a specific channel: acquires the shared context,
+ * resumes it when needed, and binds every currently queued audio element.
+ * Failures degrade silently to the HTMLAudioElement.volume fallback.
  * @param channelNumber - The channel number to initialize Web Audio for
  * @internal
  */
 const initializeWebAudioForChannel = async (channelNumber: number): Promise<void> => {
   const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
-  if (!channel || channel.webAudioContext) return;
+  if (!channel) return;
+  if (channel.webAudioContext && channel.webAudioNodes) return;
 
-  const audioContext = getAudioContext();
-  if (!audioContext) {
-    throw new Error('AudioContext creation failed');
-  }
+  const ready: boolean = await ensureChannelWebAudio(channelNumber);
+  if (!ready) return;
 
-  // Resume audio context if needed (for autoplay policy)
-  await resumeAudioContext(audioContext);
-
-  channel.webAudioContext = audioContext;
-  channel.webAudioNodes = new Map();
-
-  // Initialize Web Audio nodes for existing audio elements
+  // Bind all already-queued elements (each gets/reuses its unique node group).
   for (const audio of channel.queue) {
-    const nodes = createWebAudioNodes(audio, audioContext);
-    if (!nodes) {
-      throw new Error('Node creation failed');
-    }
-    channel.webAudioNodes.set(audio, nodes);
-    // Set initial volume to match channel volume
-    nodes.gainNode.gain.value = channel.volume;
+    bindAudioToChannel(channel, audio);
   }
 };
 
 /**
- * Sets volume for an audio element using the appropriate method (Web Audio API or standard)
+ * Disconnects and removes every node binding of a channel when Web Audio is
+ * switched off. Each bound element's `volume` is restored to the last effective
+ * gain so the HTMLAudioElement fallback preserves the audible level.
+ * @param channel - The channel to tear down
+ */
+const teardownChannelWebAudio = (channel: ExtendedAudioQueueChannel): void => {
+  if (channel.webAudioNodes) {
+    for (const [audio, nodes] of Array.from(channel.webAudioNodes.entries())) {
+      const currentGainValue: number | undefined = nodes.gainNode?.gain?.value;
+      const fallbackVolume: number =
+        lastEffectiveGain.get(audio) ??
+        (typeof currentGainValue === 'number'
+          ? currentGainValue
+          : clampVolume(channel.volume * globalVolume));
+
+      // Disconnect source and gain nodes (errors are swallowed inside the helper).
+      cleanupWebAudioNodes(nodes);
+
+      // Return the element to the standard volume fallback at the same level.
+      try {
+        audio.volume = clampVolume(fallbackVolume);
+      } catch {
+        // Some environments reject volume assignment; playback continues.
+      }
+      lastEffectiveGain.delete(audio);
+    }
+    channel.webAudioNodes.clear();
+  }
+  // Detach the channel from the shared context; the singleton context itself
+  // stays alive for other channels and for re-enabling.
+  channel.webAudioContext = undefined;
+};
+
+/**
+ * Re-chains all queued elements of a channel after Web Audio is re-enabled.
+ * Known elements reuse their cached source/gain group (never a second
+ * createMediaElementSource) and disconnected chains are re-connected.
+ * @param channelNumber - The channel to re-arm
+ */
+const rearmChannelWebAudio = async (channelNumber: number): Promise<void> => {
+  const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
+  if (!channel || !shouldUseWebAudio()) return;
+
+  const ready: boolean = await ensureChannelWebAudio(channelNumber);
+  if (!ready) return;
+
+  for (const audio of Array.from(channel.queue)) {
+    const nodes: WebAudioNodeSet | null = bindAudioToChannel(channel, audio);
+    if (nodes) {
+      applyGainToAudio(channel, audio, computeDesiredEffectiveVolume(channelNumber));
+    } else {
+      try {
+        audio.volume = computeDesiredEffectiveVolume(channelNumber);
+      } catch {
+        // ignore volume assignment failures
+      }
+    }
+  }
+};
+
+// React to global Web Audio configuration toggles: disabling releases every
+// channel's chains and restores element volume; re-enabling re-builds chains
+// for channels that still have queued audio.
+onWebAudioConfigChange((nextConfig: WebAudioConfig, previousConfig: WebAudioConfig) => {
+  if (previousConfig.enabled && !nextConfig.enabled) {
+    audioChannels.forEach((channel: ExtendedAudioQueueChannel) => {
+      if (channel) {
+        teardownChannelWebAudio(channel);
+      }
+    });
+  } else if (!previousConfig.enabled && nextConfig.enabled) {
+    audioChannels.forEach((_channel: ExtendedAudioQueueChannel, channelNumber: number) => {
+      if (audioChannels[channelNumber]) {
+        void rearmChannelWebAudio(channelNumber).catch((error: unknown) => {
+          // eslint-disable-next-line no-console
+          console.error(`Failed to re-arm Web Audio for channel ${channelNumber}:`, error);
+        });
+      }
+    });
+  }
+});
+
+/**
+ * Sets volume for an audio element using the appropriate method (Web Audio
+ * gain node when the element has a binding, otherwise the standard
+ * HTMLAudioElement.volume fallback).
  * @param audio - The audio element to set volume for
  * @param volume - Channel volume level (0-1) - will be multiplied by global volume
  * @param channelNumber - The channel number this audio belongs to
@@ -670,18 +945,14 @@ const setVolumeForAudio = async (
   channelNumber: number,
   transitionDuration?: number
 ): Promise<void> => {
-  const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
+  const channel: ExtendedAudioQueueChannel | undefined = audioChannels[channelNumber];
 
-  // Apply global volume multiplier to the channel volume
-  const actualVolume: number = volume * globalVolume;
+  // Apply global volume multiplier to the channel volume and clamp the final gain.
+  const actualVolume: number = clampVolume(volume * globalVolume);
 
-  // Use Web Audio API if available and initialized
-  if (channel?.webAudioContext && channel.webAudioNodes) {
-    const nodes = channel.webAudioNodes.get(audio);
-    if (nodes) {
-      setWebAudioVolume(nodes.gainNode, actualVolume, transitionDuration);
-      return;
-    }
+  // Web Audio gain node is the authoritative control when a binding exists.
+  if (applyGainToAudio(channel, audio, actualVolume, transitionDuration)) {
+    return;
   }
 
   // Fallback to standard HTMLAudioElement volume control
@@ -689,7 +960,13 @@ const setVolumeForAudio = async (
 };
 
 /**
- * Initializes Web Audio API nodes for a new audio element
+ * Initializes Web Audio API nodes for a new audio element.
+ *
+ * The element is bound to at most one source/gain group: repeated calls for the
+ * same element reuse the existing group and never call
+ * `createMediaElementSource` twice. If Web Audio cannot be initialized (unsupported,
+ * context creation/resume failure, node creation failure) this resolves normally
+ * and the caller keeps using the `HTMLAudioElement.volume` fallback.
  * @param audio - The audio element to initialize nodes for
  * @param channelNumber - The channel number this audio belongs to
  * @internal
@@ -701,24 +978,23 @@ export const initializeWebAudioForAudio = async (
   const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
   if (!channel) return;
 
-  // Initialize Web Audio API for the channel if needed
-  if (shouldUseWebAudio() && !channel.webAudioContext) {
+  // Initialize the shared context and channel registry if needed (graceful).
+  if (shouldUseWebAudio() && !(channel.webAudioContext && channel.webAudioNodes)) {
     await initializeWebAudioForChannel(channelNumber);
   }
 
-  // Create nodes for this specific audio element
-  if (channel.webAudioContext && channel.webAudioNodes && !channel.webAudioNodes.has(audio)) {
-    const nodes = createWebAudioNodes(audio, channel.webAudioContext);
-    if (nodes) {
-      channel.webAudioNodes.set(audio, nodes);
-      // Set initial volume to match channel volume with global volume multiplier
-      nodes.gainNode.gain.value = channel.volume * globalVolume;
-    }
-  }
+  // Create or reuse the unique node group for this specific audio element.
+  bindAudioToChannel(channel, audio);
 };
 
 /**
- * Cleans up Web Audio API nodes for an audio element
+ * Cleans up the Web Audio node group bound to an audio element: disconnects
+ * its source and gain nodes and removes the binding from the channel map.
+ *
+ * Other audio elements and other channels are unaffected. The per-element
+ * group cache in the Web Audio layer is retained so the same element can never
+ * trigger a second `createMediaElementSource`; a disconnected group is
+ * re-connected if the element is bound again (e.g. after re-enabling Web Audio).
  * @param audio - The audio element to clean up nodes for
  * @param channelNumber - The channel number this audio belongs to
  * @internal
@@ -727,9 +1003,10 @@ export const cleanupWebAudioForAudio = (audio: HTMLAudioElement, channelNumber: 
   const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
   if (!channel?.webAudioNodes) return;
 
-  const nodes = channel.webAudioNodes.get(audio);
+  const nodes: WebAudioNodeSet | undefined = channel.webAudioNodes.get(audio);
   if (nodes) {
     cleanupWebAudioNodes(nodes);
     channel.webAudioNodes.delete(audio);
+    lastEffectiveGain.delete(audio);
   }
 };

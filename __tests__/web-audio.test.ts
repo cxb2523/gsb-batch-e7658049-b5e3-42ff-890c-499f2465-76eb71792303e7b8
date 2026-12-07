@@ -14,7 +14,8 @@ import {
   setWebAudioVolume,
   getWebAudioVolume,
   resumeAudioContext,
-  cleanupWebAudioNodes
+  cleanupWebAudioNodes,
+  resetWebAudioState
 } from '../src/web-audio';
 import { WebAudioConfig, WebAudioSupport, WebAudioNodeSet } from '../src/types';
 
@@ -102,6 +103,10 @@ const originalNavigator = global.navigator;
 
 beforeEach(() => {
   jest.clearAllMocks();
+
+  // Reset the shared singleton context and per-element node cache so each
+  // test starts from a clean Web Audio runtime (getAudioContext is a singleton).
+  resetWebAudioState();
 
   // Reset Web Audio API configuration
   setWebAudioConfig({

@@ -14,6 +14,71 @@ let webAudioConfig: WebAudioConfig = {
 };
 
 /**
+ * The single shared AudioContext instance for the whole library.
+ * It is created lazily on the first need and reused by every channel so that
+ * repeated playback / channel switches never accumulate AudioContexts.
+ */
+let sharedAudioContext: AudioContext | null = null;
+
+/**
+ * Canonical cache of the one source/gain node group ever created for an audio
+ * element. A MediaElementAudioSourceNode can only be created once per element
+ * (browsers throw on a second `createMediaElementSource` call), so repeated
+ * acquisition for the same element must reuse this group. The keys are weak so
+ * entries never keep discarded audio elements (and their nodes) alive.
+ */
+let elementNodeCache: WeakMap<object, WebAudioNodeSet> = new WeakMap();
+
+/**
+ * Listener notified whenever the Web Audio configuration changes.
+ * The volume layer registers a listener to tear down / re-arm channel chains
+ * when `enabled` toggles. Keeping the listener registry here avoids a circular
+ * import between `web-audio` and `volume`.
+ */
+export type WebAudioConfigChangeListener = (
+  config: WebAudioConfig,
+  previousConfig: WebAudioConfig
+) => void;
+
+const configChangeListeners: Set<WebAudioConfigChangeListener> = new Set();
+
+/**
+ * Subscribes to Web Audio configuration changes.
+ * @param listener - Called with the new and previous configuration after a change
+ * @returns Unsubscribe function
+ * @internal
+ */
+export const onWebAudioConfigChange = (listener: WebAudioConfigChangeListener): (() => void) => {
+  configChangeListeners.add(listener);
+  return () => {
+    configChangeListeners.delete(listener);
+  };
+};
+
+/**
+ * Resets all process-wide Web Audio runtime state (shared context and the
+ * per-element node cache). This is primarily intended for test isolation and
+ * for full library teardown; normal playback never needs to call it.
+ *
+ * Note: disconnected node groups cached per element are dropped, so the next
+ * acquisition for a given element would call `createMediaElementSource` again.
+ * Production lifecycle code releases channels through the volume layer instead,
+ * which keeps the per-element cache for the lifetime of the element.
+ * @internal
+ */
+export const resetWebAudioState = (): void => {
+  if (sharedAudioContext) {
+    try {
+      void sharedAudioContext.close();
+    } catch {
+      // Ignore close errors (e.g. already closed in tests)
+    }
+  }
+  sharedAudioContext = null;
+  elementNodeCache = new WeakMap();
+};
+
+/**
  * Detects if the current device is iOS
  * @returns True if the device is iOS, false otherwise
  * @example
@@ -139,7 +204,22 @@ export const getWebAudioSupport = (): WebAudioSupport => {
  * ```
  */
 export const setWebAudioConfig = (config: Partial<WebAudioConfig>): void => {
+  const previousConfig: WebAudioConfig = { ...webAudioConfig };
   webAudioConfig = { ...webAudioConfig, ...config };
+
+  // Notify lifecycle listeners (the volume layer uses this to release or
+  // re-build channel chains when Web Audio is enabled/disabled).
+  if (config.enabled !== undefined && config.enabled !== previousConfig.enabled) {
+    configChangeListeners.forEach((listener) => {
+      try {
+        listener({ ...webAudioConfig }, previousConfig);
+      } catch (error) {
+        // A failing listener must not break configuration updates
+        // eslint-disable-next-line no-console
+        console.error('Web Audio config change listener failed:', error);
+      }
+    });
+  }
 };
 
 /**
@@ -156,33 +236,109 @@ export const getWebAudioConfig = (): WebAudioConfig => {
 };
 
 /**
- * Creates or gets an AudioContext for Web Audio API operations
- * @returns AudioContext instance or null if not supported
+ * Gets the shared AudioContext, creating the single library instance on first
+ * need. Every channel and every audio element reuses this same context, which
+ * prevents AudioContext accumulation across channel switches and replays.
+ *
+ * @returns The shared AudioContext instance or null if Web Audio is unsupported
+ *          or context creation fails (callers must fall back to
+ *          `HTMLAudioElement.volume` in that case)
  * @example
  * ```typescript
  * const context = getAudioContext();
  * if (context) {
- *   console.log('Audio context created successfully');
+ *   console.log('Shared Audio context state:', context.state);
  * }
  * ```
  */
 export const getAudioContext = (): AudioContext | null => {
+  // Reuse the single shared instance for the lifetime of the library.
+  if (sharedAudioContext) {
+    return sharedAudioContext;
+  }
+
   if (!isWebAudioSupported()) return null;
 
   try {
-    // In Node.js environment (tests), return null to allow mocking
-    if (typeof window === 'undefined') {
+    const globalScope = globalThis as unknown as {
+      AudioContext?: typeof AudioContext;
+      webkitAudioContext?: typeof AudioContext;
+    };
+    const windowScope =
+      typeof window !== 'undefined'
+        ? (window as unknown as {
+            AudioContext?: typeof AudioContext;
+            webkitAudioContext?: typeof AudioContext;
+          })
+        : undefined;
+
+    // Use standard AudioContext with webkit prefix fallback (older Safari/iOS)
+    const AudioContextClass: typeof AudioContext | undefined =
+      windowScope?.AudioContext ??
+      windowScope?.webkitAudioContext ??
+      globalScope.AudioContext ??
+      globalScope.webkitAudioContext;
+
+    if (!AudioContextClass) {
       return null;
     }
 
-    // Use existing AudioContext or create new one
-    const windowWithWebkit = window as unknown as { webkitAudioContext?: typeof AudioContext };
-    const AudioContextClass = window.AudioContext || windowWithWebkit.webkitAudioContext;
-    return new AudioContextClass();
+    sharedAudioContext = new AudioContextClass();
+    return sharedAudioContext;
   } catch (error) {
     // eslint-disable-next-line no-console
     console.error('Failed to create AudioContext:', error);
     return null;
+  }
+};
+
+/**
+ * Acquires the one source/gain node group bound to an audio element.
+ *
+ * The group is cached per element: repeated calls for the same element return
+ * the exact same nodes and never invoke `createMediaElementSource` a second
+ * time (which browsers reject). If a cached group was previously disconnected
+ * (e.g. during a config disable), the caller is responsible for reconnecting it
+ * via {@link connectWebAudioNodes}.
+ *
+ * @param audioElement - The audio element to bind
+ * @param audioContext - The shared AudioContext to create nodes with
+ * @returns The cached or newly created node set, or null if creation fails
+ * @internal
+ */
+export const acquireWebAudioNodes = (
+  audioElement: HTMLAudioElement,
+  audioContext: AudioContext
+): WebAudioNodeSet | null => {
+  const cached = elementNodeCache.get(audioElement as object);
+  if (cached) {
+    return cached;
+  }
+
+  const nodes = createWebAudioNodes(audioElement, audioContext);
+  if (nodes) {
+    elementNodeCache.set(audioElement as object, nodes);
+  }
+  return nodes;
+};
+
+/**
+ * Ensures a node group is fully chained: source -> gain -> context destination.
+ * Calling this on an already-connected group is safe (AudioNode connections to
+ * the same destination are idempotent); after {@link cleanupWebAudioNodes}
+ * disconnected the group, this re-establishes the chain for re-enabling Web
+ * Audio.
+ * @param nodes - The node set to connect
+ * @param audioContext - The context whose destination is the output
+ * @internal
+ */
+export const connectWebAudioNodes = (nodes: WebAudioNodeSet, audioContext: AudioContext): void => {
+  try {
+    nodes.sourceNode.connect(nodes.gainNode);
+    nodes.gainNode.connect(audioContext.destination);
+  } catch (error) {
+    // eslint-disable-next-line no-console
+    console.error('Error connecting Web Audio nodes:', error);
   }
 };
 

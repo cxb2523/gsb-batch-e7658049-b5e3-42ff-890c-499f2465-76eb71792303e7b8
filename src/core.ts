@@ -18,6 +18,7 @@ import {
   cleanupWebAudioForAudio,
   getGlobalVolume,
   initializeWebAudioForAudio,
+  prepareWebAudioForPlayback,
   restoreVolumeLevels
 } from './volume';
 import { setupAudioErrorHandling, handleAudioError } from './errors';
@@ -373,6 +374,11 @@ export const playAudioQueue = async (channelNumber: number): Promise<void> => {
 
   const currentAudio: HTMLAudioElement = channel.queue[0];
 
+  // Ensure the single shared AudioContext is resumed and the current element's
+  // unique source/gain binding is chained before playback. On failure this
+  // degrades silently to the HTMLAudioElement.volume fallback.
+  await prepareWebAudioForPlayback(channelNumber);
+
   // Apply channel volume with global volume multiplier if not already set
   if (currentAudio.volume === 1.0 && channel.volume !== undefined) {
     const globalVolume: number = getGlobalVolume();
@@ -513,6 +519,9 @@ export const stopCurrentAudioInChannel = async (channelNumber: number = 0): Prom
 
     currentAudio.pause();
     cleanupProgressTracking(currentAudio, channelNumber, audioChannels);
+    // Release the stopped track's source/gain nodes so they do not accumulate
+    // and cannot affect the next track routed through this channel.
+    cleanupWebAudioForAudio(currentAudio, channelNumber);
     channel.queue.shift();
     channel.isPaused = false; // Reset pause state
 
@@ -521,10 +530,15 @@ export const stopCurrentAudioInChannel = async (channelNumber: number = 0): Prom
 
     emitQueueChange(channelNumber, audioChannels);
 
-    // Start next audio immediately if there's more in queue
+    // Start the next audio immediately if there's more in queue. Await the
+    // playback setup so stopCurrent resolves only after the next track's
+    // binding/volume preparation and play() have been initiated (the Web Audio
+    // resume/bind step is async and must complete before playback).
     if (channel.queue.length > 0) {
-      // eslint-disable-next-line no-console
-      playAudioQueue(channelNumber).catch(console.error);
+      await playAudioQueue(channelNumber).catch((error: unknown) => {
+        // eslint-disable-next-line no-console
+        console.error('Failed to start next audio after stop:', error);
+      });
     }
   }
 };
@@ -562,10 +576,14 @@ export const stopAllAudioInChannel = async (channelNumber: number = 0): Promise<
         currentAudio.pause();
         cleanupProgressTracking(currentAudio, channelNumber, audioChannels);
       }
-      // Clean up all progress tracking for this channel
-      channel.queue.forEach((audio) =>
-        cleanupProgressTracking(audio, channelNumber, audioChannels)
-      );
+      // Clean up all progress tracking and Web Audio node bindings for this
+      // channel. Every queued element (including the current one) has at most
+      // one source/gain group; disconnect and remove all of them so clearing
+      // the channel releases nodes without touching other channels.
+      channel.queue.forEach((audio: HTMLAudioElement) => {
+        cleanupProgressTracking(audio, channelNumber, audioChannels);
+        cleanupWebAudioForAudio(audio, channelNumber);
+      });
       channel.queue = [];
       channel.isPaused = false; // Reset pause state
 

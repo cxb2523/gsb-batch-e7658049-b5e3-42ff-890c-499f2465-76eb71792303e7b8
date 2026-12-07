@@ -76,7 +76,9 @@ export {
 
 // Web Audio API support functions
 export {
+  acquireWebAudioNodes,
   cleanupWebAudioNodes,
+  connectWebAudioNodes,
   createWebAudioNodes,
   getAudioContext,
   getWebAudioConfig,
@@ -84,6 +86,8 @@ export {
   getWebAudioVolume,
   isIOSDevice,
   isWebAudioSupported,
+  onWebAudioConfigChange,
+  resetWebAudioState,
   resumeAudioContext,
   setWebAudioConfig,
   setWebAudioVolume,
